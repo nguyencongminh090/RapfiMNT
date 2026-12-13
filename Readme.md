@@ -37,7 +37,7 @@ You can download a pre-built package of the Rapfi engine and the Yixinboard GUI 
 
 ## About this repository
 
-This repository builds on upstream [Rapfi](https://github.com/dhbloo/rapfi) (engine sources synced from v0.44.1) and plays **Freestyle, Standard and Renju** rules. It keeps the upstream engine, protocol and network formats, and extends them with attack-oriented search, analysis commands, faster search internals and a test suite. Every change is checked against the built-in `BENCH` (node count and hash) and the unit tests before it is merged.
+This repository builds on upstream [Rapfi](https://github.com/dhbloo/rapfi) (engine sources synced from the upstream `dotb1ue/rapfi` test branch, `b8455f7`, 62 commits after v0.44.1; see the [sync note](Rapfi/docs/notes/2026-12-14-upstream-test-sync.md)) and plays **Freestyle, Standard and Renju** rules. It keeps the upstream engine, protocol and network formats, and extends them with attack-oriented search, analysis commands, faster search internals and a test suite. Every change is checked against the built-in `BENCH` (node count and hash) and the unit tests before it is merged.
 
 
 
@@ -49,6 +49,7 @@ The work below is merged into this repository. Each item links to its task docum
 
 + **VCN attack-search mode** ([VCN](Rapfi/docs/todo/VCN-search-mode.md), [VCN-02](Rapfi/docs/todo/VCN-02-attack-search-quality.md)). Victory by Continuous N-level attack: the attacker must win while the defender may pass. Enabled with `INFO VCTHREAD 0..3` (Yixin GUI option) or the one-shot `YXVCN <2..4>`. VC4 searches full-board fours, and threat ordering cuts nodes by about 32%.
 + **VCN under the MCTS searcher** ([VCN-03](Rapfi/docs/todo/VCN-03-mcts-vcn.md)). Native VCN in MCTS: a defender pass edge, VC4/VC5 terminal rules and VCN-aware node keys. On a 27-position test set, alpha-beta proves 27 and MCTS proves 23, with no wrong answers from either.
++ **VCN false-positive fix** ([VCN-04](Rapfi/docs/todo/VCN-04-false-positive-win.md)). In the MCTS searcher the defender pass is now a test applied to a node, not an edge in the graph, so VCN no longer reports a near-certain attacker win while a defence still holds.
 + **`YXANALZ` command** ([YXANALZ](Rapfi/docs/todo/YXANALZ-user-root-candidates.md)). Analyzes an explicit, user-supplied list of root moves instead of engine-generated candidates. Protocol details in [`Rapfi/docs/rules/YXANALZ-user-root-candidates.md`](Rapfi/docs/rules/YXANALZ-user-root-candidates.md).
 + **Explicit flex-four threat handling** ([SEARCH-01](Rapfi/docs/todo/SEARCH-01-oppo4-explicit-threat-node.md)). Razoring and futility rules for nodes facing a flex four are written out explicitly instead of depending on a sentinel value. Search output is unchanged.
 
@@ -58,17 +59,24 @@ The work below is merged into this repository. Each item links to its task docum
 + **64-bit visit counters** ([SEARCH-08](Rapfi/docs/todo/SEARCH-08-mcts-64bit-visits.md)). 48-bit visits are packed into the existing 16-byte `Edge`. Long searches now run past 2^32 visits (tested to 1.8e10) with no change in memory size.
 + **Sound mate bounds under the edge cut** ([SEARCH-09](Rapfi/docs/todo/SEARCH-09-mcts-bound-under-edge-cut.md), [SEARCH-10](Rapfi/docs/todo/SEARCH-10-mcts-readd-cut-moves.md)). A node with cut moves is never proven lost from its kept children alone, and the cut moves are added back when every kept reply loses. A scan of 6084 positions found no false mates.
 + **Fixes** ([SEARCH-12](Rapfi/docs/todo/SEARCH-12-mcts-forced-root-policy-assert.md), [SEARCH-13](Rapfi/docs/todo/SEARCH-13-mcts-vcn-singular-root-stop.md), [SEARCH-14](Rapfi/docs/todo/SEARCH-14-mcts-brief-mode-result-line.md)). Fixed an assert abort when the root has a five or flex four. The singular-root early stop is skipped in VCN mode. MCTS now prints a result line in BRIEF message mode.
++ **Node reclaim inside a search** ([SEARCH-16](Rapfi/docs/todo/SEARCH-16-mcts-node-reclaim.md)). When the graph memory budget is full, nodes are reclaimed during the search instead of freezing the graph. Controlled by `mcts_reclaim_target_percent`, default `50`; `0` restores the closed-graph behaviour.
++ **Slab release** ([PERF-04](Rapfi/docs/todo/PERF-04-mcts-slab-pool-trim.md)). Node slabs left without a live node after a recycle are freed, so real heap stays within the graph memory limit.
 + **Compact node table** ([PERF-03](Rapfi/docs/todo/PERF-03-mcts-node-table-footprint.md)). The `std::set` shards are replaced with tagged-pointer open addressing and a slab pool. Each node takes 75 bytes instead of 96, peak RSS drops 5.9%, and each visit costs 4-5% fewer cycles.
 
 ### Performance
 
 + **Move-ordering speedups** ([PERF-01](Rapfi/docs/todo/PERF-01-movepick-branch-miss.md), [PERF-02](Rapfi/docs/todo/PERF-02-insertion-branch-sort.md)). An LSD radix sort in the middle branch and a branchless AVX-512 insertion branch of `fastPartialSort` give about +17% nodes per second on the built-in benchmark, with bit-identical results.
 + **VNNI signed-input affine layer** ([EVAL-01](Rapfi/docs/todo/EVAL-01-vnni-i8i8-input-bias.md)). NNUE evaluation uses a +128 input-bias trick, so one `vpdpbusd` replaces a sign-split sequence on VNNI builds.
-+ **PGO builds** ([BUILD-01](Rapfi/docs/todo/BUILD-01-pgo-build.md)). Adds the `PGO_MODE` CMake option and `Rapfi/scripts/pgo_build.sh`, which give about +3.6% nodes per second over a plain release build.
++ **PGO builds** ([BUILD-01](Rapfi/docs/todo/BUILD-01-pgo-build.md)). Adds the `PGO_MODE` CMake option and `Rapfi/scripts/pgo_build.sh`, which give about +3.6% nodes per second over a plain release build. With `PGO_NET_DIR` the training also runs the network evaluator, which avoids a slowdown on NNUE builds.
+
+### Fixes and analysis
+
++ **Command after the move** ([CMD-01](Rapfi/docs/todo/CMD-01-engine-stall-no-bestmove.md)). The move is now printed after `thinking` is cleared in the callback of `think`, so a command sent right after the move is not dropped. [CMD-02](Rapfi/docs/todo/CMD-02-swap2-puttwo-nested-search.md) (Swap2 put-two) was closed as unreachable.
++ **oppo4 eval check** ([report](docs/oppo4-eval-ab-REPORT.md)). A/B measurement of a suspected evaluation bug at flex-four nodes. The bug is real, but neither the fix nor the variants played stronger than the base on Standard, so the search is unchanged.
 
 ### Testing
 
-+ **Unit tests** (`BUILD_TESTS`) covering root-move generation, move analysis, SIMD linear layers, VCN, move sorting, razoring and the MCTS node, edge and table code (228 tests at the time of writing).
++ **Unit tests** (`BUILD_TESTS`) covering root-move generation, move analysis, SIMD linear layers, VCN, move sorting, razoring and the MCTS node, edge and table code (319 tests at the time of writing).
 
 Task status and planned work are listed in [`Rapfi/TODO.md`](Rapfi/TODO.md). Process and design notes are in [`Rapfi/docs/`](Rapfi/docs/README.md).
 
@@ -83,7 +91,7 @@ This repository contains the following files and several related subprojects:
 + [AUTHORS](https://github.com/dhbloo/rapfi/blob/master/AUTHORS), a text file with the list of authors for the Rapfi project.
 + [Rapfi](https://github.com/dhbloo/rapfi/tree/master/Rapfi), a subdirectory containing the full source code of the Rapfi Gomoku/Renju engine, including a CMakeList.txt that can be used to compile Rapfi with CMake.
 + [Rapfi/docs](Rapfi/docs/README.md), process, design and task-tracking documentation of this fork; [Rapfi/TODO.md](Rapfi/TODO.md) lists the task status.
-+ [bao-cao-toi-uu-kernel-rapfi.md](bao-cao-toi-uu-kernel-rapfi.md), a (Vietnamese) kernel optimization report.
++ [docs](docs/oppo4-eval-ab-REPORT.md), measurement reports.
 + [Gomocalc](https://github.com/dhbloo/gomoku-calculator/tree/master), a subproject containing the source code of the web application [Gomoku Calculator](https://gomocalc.com).
 + [Trainer](https://github.com/dhbloo/pytorch-nnue-trainer/tree/master), a subproject containing the source code for the NNUE training code.
 + [Networks](https://github.com/dhbloo/rapfi-networks/tree/main), a submodule containing the latest network weights and config file to be used with the Rapfi engine.
@@ -143,10 +151,10 @@ For the fastest binary on GCC or Clang, run the full PGO cycle (instrumented bui
 
 ```bash
 cd Rapfi
-scripts/pgo_build.sh x64-clang-AVX512VNNI    # output: build/x64-clang-AVX512VNNI-pgo-use/pbrain-rapfi
+PGO_NET_DIR=<dir with a network> scripts/pgo_build.sh x64-clang-AVX512VNNI    # output: build/x64-clang-AVX512VNNI-pgo-use/pbrain-rapfi
 ```
 
-The profile is tied to the exact sources and compiler, so re-run it after any source change. The underlying CMake options are `PGO_MODE` (`OFF`, `GENERATE`, `USE`) and `PGO_PROFILE`.
+`PGO_NET_DIR` is optional but recommended: without it only the classical evaluator is trained and NNUE builds can run slower. The profile is tied to the exact sources and compiler, so re-run it after any source change. The underlying CMake options are `PGO_MODE` (`OFF`, `GENERATE`, `USE`) and `PGO_PROFILE`.
 
 ### Run the unit tests and benchmark
 
