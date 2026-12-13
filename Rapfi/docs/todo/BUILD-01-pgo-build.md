@@ -72,3 +72,34 @@ separately, so PGO and LTO contributions are not split. Far below the +8–20% e
 
 Not done: `rapfi_tests` was not rebuilt/run (no engine source changed; only its flag list is
 filtered). Unit tests for the engine are unaffected by this slice.
+
+## Follow-up 2026-12-14 — train the network evaluator too (`PGO_NET_DIR`)
+
+**Finding.** After the upstream `test` sync (b8455f7, commit 3e9308d) the release built by this
+script was slower than the previous release on the network the engine is actually played with,
+while faster on the built-in (classical) BENCH. Training ran only the built-in BENCH, so the
+mix9svq evaluator, heavily rewritten upstream, was profiled as cold. A plain (non-PGO) clang build
+of 3e9308d was as fast as a plain build of the pre-sync d14b636, so the loss came from the
+profile, not the merge.
+
+**Change.** `scripts/pgo_build.sh` reads `PGO_NET_DIR` (a directory with a network
+`config.toml` and its weights, e.g. `build/yixin-net`). Each training round runs the built-in
+BENCH from `$GEN_DIR` (no config) and then the network BENCH from a scratch copy
+`$GEN_DIR/train-net` (config copied, other files linked, engine binaries skipped), so the run
+never writes into the network directory. The network run must print `Evaluator set to` and a
+`Hash:` line or the script stops. A missing directory or `config.toml` stops the script before
+anything is deleted. Without `PGO_NET_DIR` the script warns and trains as before.
+
+**Measured** (clang 21, `x64-clang-AVX512VNNI`, PGO+LTO, 3 interleaved runs each, same Nodes/Hash
+in every run: built-in 17621937 / 8c1f72e5, mix9svq `build/yixin-net` config 4587838 / 4447fd06):
+
+| Binary | mix9svq Nodes/s (mean) | built-in Nodes/s (mean) |
+|---|---|---|
+| old release, d14b636, built-in training | 287389 | 992338 |
+| 3e9308d, built-in training only | 268658 (-6.5%) | 1219260 (+22.9%) |
+| 3e9308d, built-in + network training | **314159 (+9.3%)** | **1204668 (+21.4%)** |
+
+Earlier rounds the same day gave the same ordering (built-in-only training -8.4% and -11.3% on
+mix9svq against the old release). The machine is power-limited, so absolute figures move between
+rounds; compare within a round. Release command is now
+`PGO_NET_DIR=build/yixin-net scripts/pgo_build.sh x64-clang-AVX512VNNI` (see `CLAUDE.md`).
