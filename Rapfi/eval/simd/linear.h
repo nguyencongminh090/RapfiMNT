@@ -83,48 +83,58 @@ namespace detail {
             typedef detail::VecOp<int8_t, I>                    I8Op;
             typedef detail::VecOp<int32_t, I>                   I32Op;
 
-            const auto input32 = reinterpret_cast<const int32_t *>(input);
-
-            typedef VecBatch<OutSize, int32_t, I> OutB;
-            typename I32Op::R                     acc[OutB::NumBatch];
-            for (int j = 0; j < OutB::NumBatch; j++) {
-                if constexpr (Bias)
-                    acc[j] = I32LS::load(bias + j * OutB::RegWidth);
-                else
-                    acc[j] = I32Op::setzero();
-            }
-
 #if defined(USE_VNNI)
             constexpr bool UseInputBias128 = InputBiased128;
 #else
             constexpr bool UseInputBias128 = false;
 #endif
 
-            for (int i = 0; i < NumChunks; i++) {
-                auto in0 = typename I8Op::R(I32Op::set1(input32[i]));  // Broadcast input value
-                auto w0 =
-                    reinterpret_cast<const typename I8Op::R *>(weight + i * OutSize * ChunkSize);
-                if constexpr (PreReLU)
-                    in0 = I8Op::max(in0, I8Op::setzero());
-                if constexpr (UseInputBias128)
-                    // s -> (s ^ 0x80) == s + 128, once per broadcast chunk (before the j loop)
-                    in0 = I8Op::xor_(in0, I8Op::set1(static_cast<int8_t>(0x80)));
-
-                for (int j = 0; j < OutB::NumBatch; j++) {
-                    if constexpr (UseInputBias128)
-                        I8Op::dot4_u7i8_accum(acc[j], in0, I8LS::load(&w0[j]));
-                    else if constexpr (SignedInput)
-                        I8Op::dot4_i8i8_accum(acc[j], in0, I8LS::load(&w0[j]));
+            using OutB = VecBatch<OutSize, int32_t, I>;
+            constexpr int MaxTile = I == AVX512 ? 16 : 8;
+            auto runTile = [&](int first, auto width) {
+                constexpr int Tile = decltype(width)::value;
+                typename I32Op::R acc[Tile];
+                for (int j = 0; j < Tile; ++j) {
+                    if constexpr (Bias)
+                        acc[j] = I32LS::load(bias + (first + j) * OutB::RegWidth);
                     else
-                        I8Op::dot4_u7i8_accum(acc[j], in0, I8LS::load(&w0[j]));
+                        acc[j] = I32Op::setzero();
                 }
-            }
 
-            for (int j = 0; j < OutB::NumBatch; j++) {
-                if constexpr (PostReLU)
-                    acc[j] = I32Op::max(acc[j], I32Op::setzero());
-                I32LS::store(output + j * OutB::RegWidth, acc[j]);
-            }
+                for (int i = 0; i < NumChunks; ++i) {
+                    int32_t word;
+                    std::memcpy(&word, input + i * ChunkSize, sizeof(word));
+                    auto in = typename I8Op::R(I32Op::set1(word));
+                    if constexpr (PreReLU)
+                        in = I8Op::max(in, I8Op::setzero());
+                    if constexpr (UseInputBias128)
+                        // s -> (s ^ 0x80) == s + 128, once per broadcast chunk (before the j loop)
+                        in = I8Op::xor_(in, I8Op::set1(static_cast<int8_t>(0x80)));
+                    const auto *weights = weight + (i * OutSize + first * OutB::RegWidth) * ChunkSize;
+                    for (int j = 0; j < Tile; ++j) {
+                        auto w = I8LS::load(weights + j * OutB::RegWidth * ChunkSize);
+                        if constexpr (UseInputBias128)
+                            I8Op::dot4_u7i8_accum(acc[j], in, w);
+                        else if constexpr (SignedInput)
+                            I8Op::dot4_i8i8_accum(acc[j], in, w);
+                        else
+                            I8Op::dot4_u7i8_accum(acc[j], in, w);
+                    }
+                }
+
+                for (int j = 0; j < Tile; ++j) {
+                    if constexpr (PostReLU)
+                        acc[j] = I32Op::max(acc[j], I32Op::setzero());
+                    I32LS::store(output + (first + j) * OutB::RegWidth, acc[j]);
+                }
+            };
+
+            constexpr int Tail = OutB::NumBatch % MaxTile;
+            constexpr int Full = OutB::NumBatch - Tail;
+            for (int first = 0; first < Full; first += MaxTile)
+                runTile(first, std::integral_constant<int, MaxTile> {});
+            if constexpr (Tail)
+                runTile(Full, std::integral_constant<int, Tail> {});
         }
     };
 
@@ -366,6 +376,26 @@ void preprocessLinear(InputType weight[OutSize * InSize])
     }
 }
 
+/// Match a row-major weight matrix to the lane-local int32 -> int8 CReLU packs.
+/// Apply before preprocessLinear, while each group of four columns is contiguous.
+template <int OutSize, int InSize, InstructionType Inst = NativeInstType>
+void preprocessCreluInputCols(int8_t weight[OutSize * InSize])
+{
+    if constexpr (Inst == AVX2 || Inst == AVX512) {
+        constexpr int Block = detail::VecBatch<InSize, int8_t, Inst>::RegWidth;
+        static_assert(InSize % Block == 0);
+        for (int base = 0; base < OutSize * InSize; base += Block) {
+            int8_t packed[Block];
+            for (int dst = 0; dst < Block; dst += 4) {
+                const int lane = dst / 16;
+                const int reg  = dst % 16 / 4;
+                std::memcpy(packed + dst, weight + base + reg * (Block / 4) + lane * 4, 4);
+            }
+            std::memcpy(weight + base, packed, Block);
+        }
+    }
+}
+
 /// Preprocess int8/int16 hyper linear layer used for computing dynamic linear weight.
 template <int DynamicOutSize,
           int DynamicInSize,
@@ -419,6 +449,30 @@ void preprocessDynamicWeightLinear(WeightType *weight, BiasType *bias)
     }
 }
 
+/// Place hypernetwork rows and biases so lane-local int32 -> int16 packing
+/// writes the dynamic weights directly in the consuming affine kernel's order.
+template <int DynamicSize, int HyperInSize, InstructionType Inst = NativeInstType>
+void preprocessDynamicPack32(int8_t *weight, int32_t *bias)
+{
+    if constexpr (Inst == AVX2 || Inst == AVX512) {
+        constexpr int Block = detail::VecBatch<DynamicSize, int16_t, Inst>::RegWidth;
+        static_assert(DynamicSize % Block == 0);
+        for (int base = 0; base < DynamicSize; base += Block) {
+            int8_t  rows[Block][HyperInSize];
+            int32_t biases[Block];
+            for (int r = 0; r < Block; ++r) {
+                const int reg  = r / (Block / 2);
+                const int lane = r % (Block / 2) / 4;
+                const int src  = base + lane * 8 + reg * 4 + r % 4;
+                std::memcpy(rows[r], weight + src * HyperInSize, HyperInSize);
+                biases[r] = bias[src];
+            }
+            std::memcpy(weight + base * HyperInSize, rows, sizeof(rows));
+            std::memcpy(bias + base, biases, sizeof(biases));
+        }
+    }
+}
+
 /// Apply int8/int16 linear layer with int32 accumulation.
 template <int             OutSize,
           int             InSize,
@@ -426,11 +480,11 @@ template <int             OutSize,
           bool            Bias           = true,
           bool            PreReLU        = false,
           bool            PostReLU       = false,
-          bool            InputBiased128 = false,
           int             Alignment      = NativeAlignment,
           InstructionType Inst           = NativeInstType,
           typename AccType               = int32_t,
-          typename InputType             = int8_t>
+          typename InputType             = int8_t,
+          bool            InputBiased128 = false>
 FORCE_INLINE AccType *linear(AccType         *output,
                              const InputType *input,
                              const InputType  weight[OutSize * InSize],
@@ -459,6 +513,25 @@ FORCE_INLINE AccType *linear(AccType         *output,
                                                                                   bias);
 
     return output + OutSize;
+}
+
+/// EVAL-01: signed int8 input through the "+128 input-bias" kernel. The caller must have folded
+/// -128*Srow(weight) into `bias` at load time. InputBiased128 is the last template parameter of
+/// linear() so that positional Alignment/Inst arguments keep their upstream meaning.
+template <int             OutSize,
+          int             InSize,
+          bool            Bias      = true,
+          bool            PreReLU   = false,
+          bool            PostReLU  = false,
+          int             Alignment = NativeAlignment,
+          InstructionType Inst      = NativeInstType>
+FORCE_INLINE int32_t *linearInputBiased128(int32_t      *output,
+                                           const int8_t *input,
+                                           const int8_t  weight[OutSize * InSize],
+                                           const int32_t bias[OutSize])
+{
+    return linear<OutSize, InSize, true, Bias, PreReLU, PostReLU, Alignment, Inst, int32_t, int8_t,
+                  true>(output, input, weight, bias);
 }
 
 }  // namespace Evaluation::simd

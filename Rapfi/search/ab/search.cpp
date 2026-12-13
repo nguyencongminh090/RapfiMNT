@@ -42,6 +42,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <new>
 #include <optional>
 #include <random>
 #include <tuple>
@@ -92,6 +93,55 @@ void applyDeferredPolicyTrace(Tuning::PolicyTraceCandidate &candidate,
     candidate.bound            = deferred.bound;
     candidate.nodes            = deferred.nodes;
     candidate.alphaChanged     = deferred.alphaChanged;
+}
+
+void storePolicyTrace(Tuning::PolicyTraceCandidate *candidate,
+                      const DeferredPolicyTrace    &current,
+                      DeferredPolicyTrace          &deferred)
+{
+    if (candidate)
+        applyDeferredPolicyTrace(*candidate, current);
+    else
+        deferred = current;
+}
+
+void filterPolicyTraceMove(Tuning::PolicyTraceCandidate *candidate,
+                           DeferredPolicyTrace          &deferred,
+                           Pos                           move,
+                           Pos                           ttMove,
+                           Tuning::PolicyTraceFilter      filter,
+                           Tuning::PolicyTraceDisposition disposition)
+{
+    if (candidate) {
+        candidate->filter      = filter;
+        candidate->disposition = disposition;
+    }
+    else if (move == ttMove) {
+        deferred.move        = move;
+        deferred.filter      = filter;
+        deferred.disposition = disposition;
+        deferred.valid       = true;
+    }
+}
+
+void storeSearchedPolicyTraceResult(Tuning::PolicyTraceCandidate *candidate,
+                                    DeferredPolicyTrace          &current,
+                                    DeferredPolicyTrace          &deferred,
+                                    Value                         value,
+                                    Value                         beta,
+                                    uint64_t                      nodes)
+{
+    current.value        = value;
+    current.bound        = value >= beta                   ? BOUND_LOWER
+                           : value <= current.alphaBefore ? BOUND_UPPER
+                                                           : BOUND_EXACT;
+    current.nodes        = nodes;
+    current.alphaChanged = value > current.alphaBefore;
+    current.disposition = value >= beta ? Tuning::PolicyTraceDisposition::SearchedCutoff
+                          : current.alphaChanged
+                              ? Tuning::PolicyTraceDisposition::SearchedAlphaImprovement
+                              : Tuning::PolicyTraceDisposition::SearchedFailLow;
+    storePolicyTrace(candidate, current, deferred);
 }
 
 template <NodeType NT>
@@ -158,11 +208,12 @@ void finishPolicyTraceEvent(MovePicker   &mp,
         usedSelectionOrdinals[nextSelectionOrdinal] = true;
     }
     if (event->nodeType == Tuning::PolicyTraceNodeType::Root) {
-        event->rootEligibleMoves.reserve(thread.rootMoves.size());
-        for (const RootMove &rootMove : thread.rootMoves)
+        const auto &rootMoves = thread.rootMoves;
+        event->rootEligibleMoves.reserve(rootMoves.size());
+        for (const RootMove &rootMove : rootMoves)
             event->rootEligibleMoves.push_back(rootMove.pv[0]);
         for (Tuning::PolicyTraceCandidate &candidate : event->candidates)
-            if (!std::count(thread.rootMoves.begin(), thread.rootMoves.end(), candidate.move)) {
+            if (std::find(rootMoves.begin(), rootMoves.end(), candidate.move) == rootMoves.end()) {
                 candidate.filter      = Tuning::PolicyTraceFilter::RootExcluded;
                 candidate.disposition = Tuning::PolicyTraceDisposition::Filtered;
             }
@@ -217,12 +268,21 @@ void finishPolicyTraceEvent(MovePicker   &mp,
 void sortRootMoves(RootMoves::iterator begin,
                    RootMoves::iterator end,
                    bool                balanceMode,
-                   int                 balanceBias = 0)
+                   int                 balanceBias)
 {
     if (balanceMode)
         std::stable_sort(begin, end, BalanceMoveValueComparator {balanceBias});
     else
         std::stable_sort(begin, end, RootMoveValueComparator {});
+}
+
+/// Convert a utility incumbent to the open raw-score interval that can improve it.
+void balanceWindow(Value utilityAlpha, int bias, Value &rawAlpha, Value &rawBeta)
+{
+    int c = std::abs(bias);
+    assert(utilityAlpha < c);
+    rawAlpha = Value(std::max(int(utilityAlpha) + bias - c, -int(VALUE_INFINITE)));
+    rawBeta  = Value(std::min(bias + c - int(utilityAlpha), int(VALUE_INFINITE)));
 }
 
 void aspirationSearch(Rule rule, Board &board, SearchStack *ss, Value prevValue, Depth depth);
@@ -235,7 +295,13 @@ Value search(Rule         rule,
              Depth        depth,
              bool         cutNode);
 template <Rule Rule, NodeType NT>
-Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth, bool cutNode);
+Value search(Board       &board,
+             SearchStack *ss,
+             Value        alpha,
+             Value        beta,
+             Depth        depth,
+             bool         cutNode,
+             Value        balanceAlpha = -VALUE_INFINITE);
 template <Rule Rule, NodeType NT>
 Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth = 0.0f);
 template <Rule Rule, NodeType NT>
@@ -251,7 +317,10 @@ void ABSearchData::clearData(SearchThread &th)
     completedDepth  = 0;
     bestMoveChanges = 0;
     singularRoot    = false;
-    mainHistory.init(0);
+#ifdef MULTI_THREADING
+    pvNodeCounters.reset();
+#endif
+    mainHistory.clear(th.options().rule);
     counterMoveHistory.init(std::make_pair(Pos::NONE, NONE));
 }
 
@@ -279,6 +348,56 @@ void ABSearcher::clear(SearchEngine &pool, bool clearAllMemory)
 
     if (clearAllMemory)
         TT.clear();
+}
+
+void ABSearcher::preparePvNodeCounters(SearchThread &th)
+{
+#ifdef MULTI_THREADING
+    const size_t count = th.rootMoves.size();
+    if (th.engine.size() <= 1 || count == 0 || !(th.options().infoMode & SearchOptions::INFO_DETAIL)
+        || th.engine.ctx.inPonder)
+        return;
+
+    // Worker copies are complete, and search tasks have not been launched yet.
+    const bool balance2 = th.options().balanceMode == SearchOptions::BALANCE_TWO;
+    try {
+        for (const auto &worker : th.engine) {
+            assert(worker->rootMoves.size() == count);
+            for (size_t i = 0; i < count; ++i) {
+                assert(worker->rootMoves[i].pv[0] == th.rootMoves[i].pv[0]);
+                assert(!balance2 || worker->rootMoves[i].pv[1] == th.rootMoves[i].pv[1]);
+                worker->rootMoves[i].nodeId = static_cast<uint32_t>(i);
+            }
+            auto &row = worker->searchDataAs<ABSearchData>()->pvNodeCounters;
+            row       = std::make_unique<ABSearchData::PvNodeCounterBlock[]>((count + 7) / 8);
+            for (size_t i = 0; i < count; ++i)
+                row[i / 8].values[i % 8].store(0, std::memory_order_relaxed);
+        }
+    }
+    catch (const std::bad_alloc &) {
+        for (const auto &worker : th.engine)
+            worker->searchDataAs<ABSearchData>()->pvNodeCounters.reset();
+        MESSAGEL("Candidate node statistics unavailable (out of memory); "
+                 "NODES counts main-thread PV nodes only");
+    }
+#endif
+}
+
+uint64_t ABSearcher::pvNodesSearched(const SearchThread &th, const RootMove &move) const
+{
+#ifdef MULTI_THREADING
+    if (th.searchDataAs<ABSearchData>()->pvNodeCounters) {
+        uint64_t nodes = 0;
+        // Every thread, including main, publishes a row. Do not add the local value again.
+        for (const auto &worker : th.engine) {
+            const auto &row = worker->searchDataAs<ABSearchData>()->pvNodeCounters;
+            assert(row);
+            nodes += row[move.nodeId / 8].values[move.nodeId % 8].load(std::memory_order_acquire);
+        }
+        return nodes;
+    }
+#endif
+    return move.numNodes;
 }
 
 const RootMove *ABSearcher::searchMain(SearchThread &th)
@@ -309,11 +428,14 @@ const RootMove *ABSearcher::searchMain(SearchThread &th)
         }
 
         if (bestMove) {
+            th.dbClient->sync();
             ctx.bestMove = bestMove;
             ctx.printer.printBestmoveWithoutSearch(th, bestMove, bestMoveValue, 0, nullptr);
             return nullptr;
         }
     }
+
+    preparePvNodeCounters(th);
 
     // Init transposition table generation
     TT.incGeneration();
@@ -416,15 +538,19 @@ void ABSearcher::search(SearchThread &th)
                              Depth(sd.rootDepth));
 
             // Send out various information to GUI
-            if (mainThread)
+            if (mainThread) {
+                // Read the candidate before the printer samples the global total.
+                const uint64_t pvNodes = pvNodesSearched(*mainThread, th.rootMoves[sd.pvIdx]);
                 ctx.printer.printPvCompletes(*mainThread,
                                              ctx.timectl,
                                              sd.rootDepth,
                                              sd.pvIdx,
-                                             sd.multiPv);
+                                             sd.multiPv,
+                                             pvNodes);
+            }
 
             // Sort the PV lines searched so far. When we are in balance move mode,
-            // sort according to negative absolute value rather than its original value.
+            // sort according to distance to the target rather than the original value.
             sortRootMoves(th.rootMoves.begin(),
                           th.rootMoves.begin() + sd.pvIdx + 1,
                           options.balanceMode,
@@ -490,7 +616,7 @@ void ABSearcher::search(SearchThread &th)
                 && !ctx.inPonder) {
                 // Start pondering after foreground searching naturally ended
                 ctx.markPonderingAvailable();
-                th.engine.stopThinking();
+                th.engine.stopAfterIteration();
             }
         }
     }
@@ -630,11 +756,11 @@ void aspirationSearch(Rule rule, Board &board, SearchStack *ss, Value prevValue,
         // are set to -VALUE_INFINITE and we want to keep the same order for all the moves except
         // the new PV that goes to the front.
         // In case of MultiPV search, the already searched PV lines are preserved.
-        // When in balance mode, sort according to negative absolute value.
-        // (Deliberately bias-less here, matching the original behavior.)
+        // When in balance mode, sort according to distance to the target.
         sortRootMoves(thisThread->rootMoves.begin() + searchData->pvIdx,
                       thisThread->rootMoves.end(),
-                      thisThread->options().balanceMode);
+                      thisThread->options().balanceMode,
+                      thisThread->options().balanceBias);
 
         // If search has been stopped, break immediately. Sorting result is safe to use.
         if (thisThread->engine.isTerminating())
@@ -685,22 +811,32 @@ Value search(Rule         rule,
 {
     assert(rule < RULE_NB);
 
-    auto searchWithRule = [&](Rule r) {
+    auto searchWithRule = [&](Rule r, Value balanceAlpha = -VALUE_INFINITE) {
         switch (r) {
         default:
         case Rule::FREESTYLE:
-            return search<Rule::FREESTYLE, NT>(board, ss, alpha, beta, depth, cutNode);
+            return search<Rule::FREESTYLE, NT>(board,
+                                               ss,
+                                               alpha,
+                                               beta,
+                                               depth,
+                                               cutNode,
+                                               balanceAlpha);
         case Rule::STANDARD:
-            return search<Rule::STANDARD, NT>(board, ss, alpha, beta, depth, cutNode);
-        case Rule::RENJU: return search<Rule::RENJU, NT>(board, ss, alpha, beta, depth, cutNode);
+            return search<Rule::STANDARD, NT>(board, ss, alpha, beta, depth, cutNode, balanceAlpha);
+        case Rule::RENJU:
+            return search<Rule::RENJU, NT>(board, ss, alpha, beta, depth, cutNode, balanceAlpha);
         }
     };
 
     // Loop for first move in balance move mode
     SearchThread *thisThread = board.thisThread();
     if (NT == Root && thisThread->options().balanceMode == SearchOptions::BALANCE_TWO) {
-        Value bestValue = -VALUE_INFINITE;
-        ss->moveCount   = 0;
+        const int     bias       = thisThread->options().balanceBias;
+        ABSearchData *searchData = thisThread->searchDataAs<ABSearchData>();
+        Value         bestValue  = -VALUE_INFINITE;
+
+        ss->moveCount = 0;
         MovePicker mp(rule,
                       board,
                       MovePicker::ExtraArgs<MovePicker::MAIN> {
@@ -720,22 +856,43 @@ Value search(Rule         rule,
 
         // Iterate first move in balance2 move pair
         while (Pos move = mp()) {
-            board.move(rule, move);
-            Value value = searchWithRule(rule);
-            board.undo(rule);
-            assert(value <= 0);
+            if (thisThread->engine.isTerminating())
+                return VALUE_NONE;
+            if (!std::any_of(thisThread->rootMoves.begin() + searchData->pvIdx,
+                             thisThread->rootMoves.end(),
+                             [=](const RootMove &rm) { return rm.pv[0] == move; }))
+                continue;
 
-            // Check for a new best value and update alpha, beta
-            if (value > bestValue) {
-                bestValue = value;
-                if (value > alpha) {
-                    alpha = value;
-                    beta  = -alpha;
-                    // Break if search window size reaches zero
-                    if (alpha >= beta)
-                        return bestValue;
-                }
+            balanceWindow(bestValue, bias, alpha, beta);
+            board.move(rule, move);
+            Value value = searchWithRule(rule, bestValue);
+            board.undo(rule);
+            if (thisThread->engine.isTerminating())
+                return VALUE_NONE;
+            if (value == -VALUE_BLOCKED || value == VALUE_NONE) {
+                for (auto rm = thisThread->rootMoves.begin() + searchData->pvIdx;
+                     rm != thisThread->rootMoves.end();
+                     ++rm)
+                    if (rm->pv[0] == move)
+                        rm->value = VALUE_NONE;
+                continue;
             }
+            assert(value <= std::abs(bias));
+
+            bestValue = std::max(bestValue, value);
+            if (bestValue == std::abs(bias))
+                break;
+        }
+        if (thisThread->engine.isTerminating())
+            return VALUE_NONE;
+        if (bestValue == -VALUE_INFINITE) {
+            // Only a wholly unscored root falls back; Balance2 reports the second mover's score.
+            Value rawValue = -getDrawValue(board, thisThread->options(), ss->ply);
+            for (auto rm = thisThread->rootMoves.begin() + searchData->pvIdx;
+                 rm != thisThread->rootMoves.end();
+                 ++rm)
+                rm->value = rawValue;
+            return balancedValue(rawValue, bias);
         }
         return bestValue;
     }
@@ -935,11 +1092,12 @@ void writeDatabaseRecord(Board              &board,
             Database::DBRecord newRecord;
 
             // Assign determined label if we have a sure win/loss
-            // Do not inherit determined label from queried record,
-            // only write determined label when we have searched it.
+            // Only inherit ordinary non-determined labels; completed results
+            // must not retain a structural null label.
             newRecord.label = isWin    ? Database::LABEL_LOSE  // Loss for opponent
                               : isLoss ? Database::LABEL_WIN   // Win for opponent
-                              : db.hit && !Database::isDeterminedLabel(db.record.label)
+                              : db.hit && !db.record.isNull()
+                                        && !Database::isDeterminedLabel(db.record.label)
                                   ? db.record.label
                                   : Database::LABEL_NONE;
             newRecord.value = searchValueToStoredValue(bestValue, ss->ply);
@@ -1003,6 +1161,14 @@ std::pair<Value, int> computeStaticEval(Board       &board,
     return {eval, ss->staticEval - (ss - 2)->staticEval};
 }
 
+// Each empty cell contributes at most one pattern count per color.
+const auto ComplexityLog = [] {
+    std::array<float, 2 * MAX_BOARD_SIZE * MAX_BOARD_SIZE + 2> table {};
+    for (size_t count = 1; count < table.size(); ++count)
+        table[count] = ::logf(static_cast<float>(count));
+    return table;
+}();
+
 /// Compute a complexity metric of the position from both sides' pattern4 counts.
 inline float positionComplexity(const Board &board, Color self, Color oppo)
 {
@@ -1011,7 +1177,7 @@ inline float positionComplexity(const Board &board, Color self, Color oppo)
         complexCount += board.p4Count(self, (Pattern4)pat4);
         complexCount += board.p4Count(oppo, (Pattern4)pat4);
     }
-    return ::logf(complexCount);
+    return ComplexityLog[complexCount];
 }
 
 /// Heuristic classification of the move about to be searched, consumed by the
@@ -1130,7 +1296,7 @@ Value updateRootMove(Board       &board,
                      Value        value,
                      Value        alpha,
                      int          moveCount,
-                     uint64_t     curNumNodes,
+                     uint64_t     pvNodes,
                      int         &nonMatedCount)
 {
     SearchThread  *thisThread = board.thisThread();
@@ -1145,15 +1311,20 @@ Value updateRootMove(Board       &board,
                   ->rootMoves[thisThread->balance2Moves[Balance2Move {board.getLastMove(), move}]]
              : *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
 
-    // If we are in balance move mode, map the original move value to its negative
-    // absolute value, which makes best move and PV selection based on how balanced
-    // a move is rather than how good a move is. Note that move value recorded in
-    // RootMove is kept unchanged for better eval output.
+    // Compare balance utility while keeping the original score for eval output.
     if (options.balanceMode)
         value = balancedValue(value, options.balanceBias);
 
     // Check for PV move or new best move.
-    rm.numNodes += thisThread->numNodes.load(std::memory_order_relaxed) - curNumNodes;
+    if (pvNodes) {
+        rm.numNodes += pvNodes;
+#ifdef MULTI_THREADING
+        if (searchData->pvNodeCounters)
+            searchData->pvNodeCounters[rm.nodeId / 8].values[rm.nodeId % 8].store(
+                rm.numNodes,
+                std::memory_order_release);
+#endif
+    }
     rm.selDepth = thisThread->selDepth;
     if (moveCount == 1 || value > alpha) {
         rm.value = moveValue;
@@ -1178,7 +1349,7 @@ Value updateRootMove(Board       &board,
     }
 
     // We record how many moves is not mated at root, which can indicate singular root.
-    if (value > VALUE_MATED_IN_MAX_PLY)
+    if (moveValue > VALUE_MATED_IN_MAX_PLY)
         nonMatedCount++;
 
     return value;
@@ -1186,7 +1357,13 @@ Value updateRootMove(Board       &board,
 
 /// The main search function for both PV and non-PV nodes
 template <Rule Rule, NodeType NT>
-Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth, bool cutNode)
+Value search(Board       &board,
+             SearchStack *ss,
+             Value        alpha,
+             Value        beta,
+             Depth        depth,
+             bool         cutNode,
+             Value        balanceAlpha)
 {
     constexpr bool PvNode   = NT == PV || NT == Root;
     constexpr bool RootNode = NT == Root;
@@ -1202,6 +1379,20 @@ Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth
     SearchThread  *thisThread = board.thisThread();
     ABSearchData  *searchData = thisThread->searchDataAs<ABSearchData>();
     SearchOptions &options    = thisThread->options();
+    const bool     balanceRoot = RootNode && options.balanceMode;
+    // Terminal and blocked-root fallbacks still publish raw scores.
+    auto rootFallback = [&](Value rawValue) {
+        if (balanceRoot && rawValue > -VALUE_INFINITE && rawValue < VALUE_INFINITE) {
+            for (auto rm = thisThread->rootMoves.begin() + searchData->pvIdx;
+                 rm != thisThread->rootMoves.end();
+                 ++rm)
+                if (options.balanceMode != SearchOptions::BALANCE_TWO
+                    || rm->pv[0] == board.getLastMove())
+                    rm->value = rawValue;
+            return balancedValue(rawValue, options.balanceBias);
+        }
+        return rawValue;
+    };
 #ifdef POLICY_TRAINING
     const bool     policyTraceEnabled    = thisThread->engine.policyTraceSession() != nullptr;
     const uint64_t policyTraceNodeStart  = thisThread->numNodes.load(std::memory_order_relaxed);
@@ -1230,13 +1421,14 @@ Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth
 
     // Dive into vcf search when the depth reaches zero (~17 elo)
     if (depth <= 0.0f) {
-        return oppo5 ? vcfdefend<Rule, NT>(board, ss, alpha, beta)
-                     : vcfsearch<Rule, NT>(board, ss, alpha, beta);
+        return rootFallback(oppo5 ? vcfdefend<Rule, NT>(board, ss, alpha, beta)
+                                  : vcfsearch<Rule, NT>(board, ss, alpha, beta));
     }
 
     int            moveCount = 0, nonMatedCount = 0;
-    Value          bestValue = -VALUE_INFINITE, value;
-    Pos            bestMove = Pos::NONE;
+    Value          bestValue    = -VALUE_INFINITE, value;
+    Value          bestRawValue = -VALUE_INFINITE;
+    Pos            bestMove     = Pos::NONE;
     HistoryTracker histTracker(board, ss);
 
     // Update selDepth (selDepth counts from 1, ply from 0)
@@ -1286,8 +1478,11 @@ Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth
         // Pass current number of null moves to next ply
         (ss + 1)->numNullMoves = ss->numNullMoves;
     }
-    else
+    else {
+        if (balanceRoot)
+            searchData->rootAlpha = alpha;
         searchData->rootDelta = beta - alpha;
+    }
 
     // Step 4. Transposition table lookup.
     // Use a different hash key in case of an skip move to avoid overriding full search result.
@@ -1322,8 +1517,13 @@ Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth
 
     // Step 5. Database query
     DBProbeState db;
-    if (auto dbCutValue = probeDatabaseAtNode<Rule, NT>(board, ss, alpha, beta, depth, posKey, db))
-        return *dbCutValue;
+    if (auto dbCutValue =
+            probeDatabaseAtNode<Rule, NT>(board, ss, alpha, beta, depth, posKey, db)) {
+        if (balanceRoot && options.balanceMode != SearchOptions::BALANCE_TWO
+            && *dbCutValue == -VALUE_BLOCKED)
+            return rootFallback(getDrawValue(board, options, ss->ply));
+        return rootFallback(*dbCutValue);
+    }
 
     // Step 6. Static evaluation
     Value eval        = VALUE_NONE;
@@ -1408,14 +1608,20 @@ Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth
 
     // Drop to vcfsearch if depth is below zero
     if (depth <= 0)
-        return vcfsearch<Rule, NT>(board, ss, alpha, beta);
+        return rootFallback(vcfsearch<Rule, NT>(board, ss, alpha, beta));
 
     // Internal iterative deepening on higher depth (~1 elo)
     if (depth >= IID_DEPTH && !ttMove) {
         depth -= IIR_REDUCTION[Rule];
 
         // We only need best move from the iid search, so we just discard its result
-        search<Rule, NT>(board, ss, alpha, beta, depth - iidDepthReduction<Rule>(depth), cutNode);
+        search<Rule, NT>(board,
+                         ss,
+                         alpha,
+                         beta,
+                         depth - iidDepthReduction<Rule>(depth),
+                         cutNode,
+                         balanceAlpha);
 
         // Get best move from transposition table, which should be just written by the search.
         Value tmpEval;
@@ -1427,12 +1633,10 @@ Value search(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth
 
     // When opponent is doing A_FIVE attack, search starts from here
 moves_loop:
-    SearchContext &ctx         = thisThread->engine.ctx;
-    uint64_t       curNumNodes = 0;
-    ss->dbChildWritten         = false;
+    SearchContext &ctx = thisThread->engine.ctx;
+    ss->dbChildWritten = false;
 
-    // Calculate a complexity metric for current position
-    float complexity = positionComplexity(board, self, oppo);
+    float complexity = -1.0f;
 
     // Fail-High reduction (~50 elo)
     // Indicate cutNode that will probably fail high if current eval is far above beta
@@ -1456,6 +1660,7 @@ moves_loop:
                                              board.sideToMove(),
                                              searchData->mainHistory,
                                              searchData->counterMoveHistory),
+                      !PvNode && depth <= 4,
                       false,
                       1.0f,
                       vcnDefenderPass,
@@ -1481,94 +1686,52 @@ moves_loop:
         // Skip excluded move when in Singular extension search
         if (!RootNode && move == skipMove) {
 #ifdef POLICY_TRAINING
-            if (policyTraceCandidate) {
-                policyTraceCandidate->filter = Tuning::PolicyTraceFilter::SingularExcluded;
-                policyTraceCandidate->disposition =
-                    Tuning::PolicyTraceDisposition::SingularExcluded;
-            }
-            else if (move == ttMove) {
-                deferredPolicyTrace.move        = move;
-                deferredPolicyTrace.filter      = Tuning::PolicyTraceFilter::SingularExcluded;
-                deferredPolicyTrace.disposition =
-                    Tuning::PolicyTraceDisposition::SingularExcluded;
-                deferredPolicyTrace.valid = true;
-            }
+            filterPolicyTraceMove(policyTraceCandidate,
+                                  deferredPolicyTrace,
+                                  move,
+                                  ttMove,
+                                  Tuning::PolicyTraceFilter::SingularExcluded,
+                                  Tuning::PolicyTraceDisposition::SingularExcluded);
 #endif
             continue;
         }
 
         if (RootNode) {
-            if (options.balanceMode == SearchOptions::BALANCE_TWO) {
+            const auto &rootMoves  = thisThread->rootMoves;
+            const auto  pvBegin    = rootMoves.begin() + searchData->pvIdx;
+            const bool  balanceTwo = options.balanceMode == SearchOptions::BALANCE_TWO;
+            bool        excluded;
+            if (balanceTwo) {
                 Balance2Move b2move {board.getLastMove(), move};
-
-                // Skip balance move pair not listed in Root Move List
-                if (thisThread->balance2Moves.find(b2move) == thisThread->balance2Moves.end()) {
-#ifdef POLICY_TRAINING
-                    if (policyTraceCandidate) {
-                        policyTraceCandidate->filter = Tuning::PolicyTraceFilter::RootExcluded;
-                        policyTraceCandidate->disposition =
-                            Tuning::PolicyTraceDisposition::Filtered;
-                    }
-                    else if (move == ttMove) {
-                        deferredPolicyTrace.move        = move;
-                        deferredPolicyTrace.filter      = Tuning::PolicyTraceFilter::RootExcluded;
-                        deferredPolicyTrace.disposition =
-                            Tuning::PolicyTraceDisposition::Filtered;
-                        deferredPolicyTrace.valid = true;
-                    }
-#endif
-                    continue;
-                }
-
-                // Skip moves not in root move list and PV moves that have been already searched
-                if (std::count(thisThread->rootMoves.begin(),
-                               thisThread->rootMoves.begin() + searchData->pvIdx,
-                               b2move)) {
-#ifdef POLICY_TRAINING
-                    if (policyTraceCandidate) {
-                        policyTraceCandidate->filter = Tuning::PolicyTraceFilter::RootExcluded;
-                        policyTraceCandidate->disposition =
-                            Tuning::PolicyTraceDisposition::Filtered;
-                    }
-                    else if (move == ttMove) {
-                        deferredPolicyTrace.move        = move;
-                        deferredPolicyTrace.filter      = Tuning::PolicyTraceFilter::RootExcluded;
-                        deferredPolicyTrace.disposition =
-                            Tuning::PolicyTraceDisposition::Filtered;
-                        deferredPolicyTrace.valid = true;
-                    }
-#endif
-                    continue;
-                }
-
-                // Restore previous movecount from stack
-                if (!moveCount)
-                    moveCount = ss->moveCount;
-
-                // Prevent moveCount overflow in reduction()
-                moveCount = std::min(moveCount, MAX_MOVES - 1);
+                // The pair must be registered and absent from the already searched prefix.
+                excluded = thisThread->balance2Moves.find(b2move) == thisThread->balance2Moves.end()
+                           || std::find(rootMoves.begin(), pvBegin, b2move) != pvBegin;
             }
-            // Skip moves not in root move list and PV moves that have been already searched
-            else if (!std::count(thisThread->rootMoves.begin() + searchData->pvIdx,
-                                 thisThread->rootMoves.end(),
-                                 move)) {
+            else {
+                // Ordinary root moves must occur in the remaining suffix.
+                excluded = std::find(pvBegin, rootMoves.end(), move) == rootMoves.end();
+            }
+
+            if (excluded) {
 #ifdef POLICY_TRAINING
-                if (policyTraceCandidate) {
-                    policyTraceCandidate->filter      = Tuning::PolicyTraceFilter::RootExcluded;
-                    policyTraceCandidate->disposition = Tuning::PolicyTraceDisposition::Filtered;
-                }
-                else if (move == ttMove) {
-                    deferredPolicyTrace.move        = move;
-                    deferredPolicyTrace.filter      = Tuning::PolicyTraceFilter::RootExcluded;
-                    deferredPolicyTrace.disposition =
-                        Tuning::PolicyTraceDisposition::Filtered;
-                    deferredPolicyTrace.valid = true;
-                }
+                filterPolicyTraceMove(policyTraceCandidate,
+                                      deferredPolicyTrace,
+                                      move,
+                                      ttMove,
+                                      Tuning::PolicyTraceFilter::RootExcluded,
+                                      Tuning::PolicyTraceDisposition::Filtered);
 #endif
                 continue;
             }
 
-            curNumNodes = thisThread->numNodes.load(std::memory_order_relaxed);
+            if (balanceTwo) {
+                // Restore previous move count from the stack.
+                if (!moveCount)
+                    moveCount = ss->moveCount;
+
+                // Prevent moveCount overflow in reduction().
+                moveCount = std::min(moveCount, MAX_MOVES - 1);
+            }
         }
 
         if (RootNode && thisThread->isMainThread())
@@ -1612,10 +1775,7 @@ moves_loop:
             if (moveCount >= futilityMoveCount(depth, improvement > 0)) {
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::MoveCountPruned;
-                if (policyTraceCandidate)
-                    applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-                else
-                    deferredPolicyTrace = currentPolicyTrace;
+                storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
                 continue;
             }
@@ -1625,10 +1785,7 @@ moves_loop:
             if (mt.trivial && depth < TRIVIAL_PRUN_DEPTH && move != Pos::PASS) {
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::TrivialPruned;
-                if (policyTraceCandidate)
-                    applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-                else
-                    deferredPolicyTrace = currentPolicyTrace;
+                storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
                 continue;
             }
@@ -1639,10 +1796,7 @@ moves_loop:
                 && mp.curMoveScore() < policyPruningScore<Rule>(depth)) {
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::PolicyPruned;
-                if (policyTraceCandidate)
-                    applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-                else
-                    deferredPolicyTrace = currentPolicyTrace;
+                storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
                 continue;
             }
@@ -1652,10 +1806,7 @@ moves_loop:
 #ifdef POLICY_TRAINING
                 currentPolicyTrace.disposition =
                     Tuning::PolicyTraceDisposition::DistractDefensePruned;
-                if (policyTraceCandidate)
-                    applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-                else
-                    deferredPolicyTrace = currentPolicyTrace;
+                storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
                 continue;
             }
@@ -1744,6 +1895,12 @@ moves_loop:
         currentPolicyTrace.plannedReduction = 0;
 #endif
 
+        // Never reduce a pass (VCN defender).
+        const bool applyLmr = depth >= 2 && moveCount > 1 + RootNode && move != Pos::PASS;
+        // Read the parent counts before the first reduced move changes the board.
+        if (applyLmr && complexity < 0.0f)
+            complexity = positionComplexity(board, self, oppo);
+
         // Step 14. Make the move
         // Prefetch the child's TT line before the board update, so the memory access
         // overlaps the whole pattern walk instead of starting after it.
@@ -1754,7 +1911,7 @@ moves_loop:
 
         // Step 15. Late move reduction (LMR). Moves are searched with a reduced
         // depth and will be re-searched at full depth if fail high.
-        if (depth >= 2 && moveCount > 1 + RootNode && move != Pos::PASS) {  // never reduce a pass
+        if (applyLmr) {
             Depth r = computeLmrReduction<Rule, NT>(board,
                                                     ss,
                                                     mp,
@@ -1784,7 +1941,8 @@ moves_loop:
 
             if (value > alpha && d < newDepth) {
                 // Extra extension in lmr (~13 elo)
-                Depth ext = lmrExtension<Rule>(newDepth, d, value, alpha, bestValue);
+                Value lmrBestValue = balanceRoot && options.balanceBias ? bestRawValue : bestValue;
+                Depth ext          = lmrExtension<Rule>(newDepth, d, value, alpha, lmrBestValue);
                 // Do not allow more extension if extra extension is already high
                 if (ss->extraExtension >= LMR_EXTRA_MAX_DEPTH)
                     ext = std::min(ext, 1.0f);
@@ -1815,29 +1973,33 @@ moves_loop:
             value = -search<Rule, NonPV>(board, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);
         }
 
-        // For balance move mode, we also check if a move can trigger beta cut
-        // (which is too good to be balanced), so we can safely discard this move.
-        if (RootNode && options.balanceMode && moveCount > 1 && value > alpha) {
+        // Balance candidates must also fall below the raw upper bound.
+        if (balanceRoot && moveCount > 1 && value > alpha) {
 #ifdef POLICY_TRAINING
             recordPolicyTraceSearch(currentPolicyTrace, newDepth);
 #endif
             value = -search<Rule, NonPV>(board, ss + 1, -beta, -(beta - 1), newDepth, !cutNode);
         }
 
+        uint64_t pvNodes = 0;
         // For PV nodes only, do a full PV search on the first move or after a fail
         // high (in the latter case search only if value < beta), otherwise let the
         // parent node fail low with value <= alpha and try another move.
         if (PvNode
             && (moveCount == 1
-                || (RootNode && options.balanceMode
-                        ? balancedValue(value, options.balanceBias) > alpha
-                        : value > alpha && (RootNode || value < beta)))) {
+                || (balanceRoot ? value > alpha && value < beta
+                                : value > alpha && (RootNode || value < beta)))) {
 #ifdef POLICY_TRAINING
             recordPolicyTraceSearch(currentPolicyTrace, newDepth);
 #endif
             (ss + 1)->pv[0]        = Pos::NONE;
             (ss + 1)->dbValueDepth = INT16_MIN;  // Clear database value depth of next move
+            // Exclude preceding root scouts, but include all work inside this PV call.
+            if constexpr (RootNode)
+                pvNodes = thisThread->numNodes.load(std::memory_order_relaxed);
             value = -search<Rule, PV>(board, ss + 1, -beta, -alpha, newDepth, false);
+            if constexpr (RootNode)
+                pvNodes = thisThread->numNodes.load(std::memory_order_relaxed) - pvNodes;
         }
 
         // Step 17. Undo move
@@ -1871,81 +2033,72 @@ moves_loop:
             currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::DatabaseBlocked;
             currentPolicyTrace.nodes =
                 thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart;
-            if (policyTraceCandidate)
-                applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-            else
-                deferredPolicyTrace = currentPolicyTrace;
+            storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
 #endif
             continue;
         }
 
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
 
+        const Value rawValue = value;
         if (RootNode)
             value = updateRootMove(board,
                                    ss,
                                    move,
                                    value,
-                                   alpha,
+                                   balanceRoot ? balanceAlpha : alpha,
                                    moveCount,
-                                   curNumNodes,
+                                   pvNodes,
                                    nonMatedCount);
 
 #ifdef POLICY_TRAINING
-        currentPolicyTrace.value = value;
-        currentPolicyTrace.bound = value >= beta                             ? BOUND_LOWER
-                                   : value <= currentPolicyTrace.alphaBefore ? BOUND_UPPER
-                                                                             : BOUND_EXACT;
-        currentPolicyTrace.nodes =
-            thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart;
-        currentPolicyTrace.alphaChanged = value > currentPolicyTrace.alphaBefore;
-        currentPolicyTrace.disposition =
-            value >= beta ? Tuning::PolicyTraceDisposition::SearchedCutoff
-            : value > currentPolicyTrace.alphaBefore
-                ? Tuning::PolicyTraceDisposition::SearchedAlphaImprovement
-                : Tuning::PolicyTraceDisposition::SearchedFailLow;
-        if (policyTraceCandidate)
-            applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-        else
-            deferredPolicyTrace = currentPolicyTrace;
+        storeSearchedPolicyTraceResult(
+            policyTraceCandidate,
+            currentPolicyTrace,
+            deferredPolicyTrace,
+            value,
+            beta,
+            thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart);
 #endif
 
         // Update best value, best move and PV.
         if (value > bestValue) {
             bestValue = value;
+            bestRawValue = rawValue;
 
             // Update database value depth of current move
             if (PvNode)
                 ss->dbValueDepth = (ss + 1)->dbValueDepth + 1;
 
-            if (value > alpha) {
+            if (value > (balanceRoot ? balanceAlpha : alpha)) {
                 bestMove = move;  // Only update best move in pv or fail high node
 
                 if (PvNode && !RootNode)  // Update pv even in fail-high case
                     ss->updatePv(move);
 
-                if (value >= beta) {
+                if (!balanceRoot && value >= beta) {
                     break;  // Fail high
                 }
                 else {
-                    alpha = value;  // Update alpha, make sure alpha < beta
+                    if (balanceRoot) {
+                        balanceAlpha = value;
+                        if (balanceAlpha == std::abs(options.balanceBias))
+                            alpha = beta = Value(options.balanceBias);
+                        else
+                            balanceWindow(balanceAlpha, options.balanceBias, alpha, beta);
+                    }
+                    else
+                        alpha = value;  // Update alpha, make sure alpha < beta
 
                     if (RootNode)
                         searchData->rootAlpha = alpha;
 
                     // Reduce other moves if we have found at least one score improvement (~26 elo)
-                    if (depth > 2 && depth < 12 && std::abs(value) < 2000)
+                    if (depth > 2 && depth < 12 && std::abs(rawValue) < 2000)
                         depth -= ALPHA_IMPROVEMENT_REDUCTION;
 
-                    // If we are in balance move mode, we also shrink beta as to narrow
-                    // the search window to [-abs(v-bias)+bias, abs(v-bias)+bias].
-                    if (RootNode && options.balanceMode) {
-                        assert(alpha <= options.balanceBias);
-                        beta = Value(2 * options.balanceBias) - alpha;
-                        // Break if search window size reaches zero
-                        if (alpha >= beta)
-                            break;
-                    }
+                    if (balanceRoot && alpha >= beta)
+                        break;  // The raw score exactly matches the target.
                 }
             }
         }
@@ -1971,11 +2124,13 @@ moves_loop:
     // If moves were generated but none produced a value, every one of them
     // was blocked by a database record: propagate the block to the parent
     // instead of treating -VALUE_INFINITE as a searched score (which would
-    // poison the TT and could persist a fabricated loss record). The root
-    // has no caller that understands the block sentinel, so fall back to a
-    // draw score there.
-    if (moveCount && bestValue == -VALUE_INFINITE)
-        return RootNode ? getDrawValue(board, options, ss->ply) : -VALUE_BLOCKED;
+    // poison the TT and could persist a fabricated loss record). Balance2's
+    // outer root skips blocked groups; only a whole root falls back to a draw.
+    if (moveCount && bestValue == -VALUE_INFINITE) {
+        if (RootNode && options.balanceMode != SearchOptions::BALANCE_TWO)
+            return rootFallback(getDrawValue(board, options, ss->ply));
+        return -VALUE_BLOCKED;
+    }
 
     // Step 19. Check for mate
     // All legal moves have been searched and if there are no legal moves, it must be a mate
@@ -1991,19 +2146,23 @@ moves_loop:
                 bestValue = getDrawValue(board, options, ss->ply);
         }
 
-        if (RootNode) {
+        if (RootNode && !balanceRoot) {
             // All remaining losing root moves are marked with this value
             std::for_each(thisThread->rootMoves.begin() + searchData->pvIdx,
                           thisThread->rootMoves.end(),
                           [=](RootMove &rm) { rm.value = bestValue; });
         }
+        bestValue = rootFallback(bestValue);
     }
     // If we have found a best move, update move heuristics
     else if (bestMove)
-        histTracker.updateBestmoveStats(depth, bestMove, bestValue);
+        histTracker.updateBestmoveStats(depth, bestMove, balanceRoot ? bestRawValue : bestValue);
 
     // Step 20. Update database record
-    Bound bound = bestValue >= beta ? BOUND_LOWER : PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER;
+    Bound bound = bestValue >= (balanceRoot ? Value(std::abs(options.balanceBias)) : beta)
+                      ? BOUND_LOWER
+                  : PvNode && bestMove ? BOUND_EXACT
+                                       : BOUND_UPPER;
     writeDatabaseRecord<Rule, NT>(board, ss, depth, bestValue, bound, db);
 
     // Adjust best value with Win/Loss record from database in PV node
@@ -2042,7 +2201,7 @@ moves_loop:
     // Step 21. Save TT entry for this position
     // If no good move is found and the previous position was ttPv, then the previous
     // opponent move is probably good and the new position is added to the search tree.
-    if (bestValue <= alpha)
+    if (bestValue <= (balanceRoot ? balanceAlpha : alpha))
         ss->ttPv = ss->ttPv || ((ss - 1)->ttPv && depth > 3);
     // Otherwise, a counter move has been found and if the position is the last leaf
     // in the search tree, remove the position from the search tree.
@@ -2272,22 +2431,13 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
             return VALUE_NONE;
 
 #ifdef POLICY_TRAINING
-        currentPolicyTrace.value = value;
-        currentPolicyTrace.bound = value >= beta                             ? BOUND_LOWER
-                                   : value <= currentPolicyTrace.alphaBefore ? BOUND_UPPER
-                                                                             : BOUND_EXACT;
-        currentPolicyTrace.nodes =
-            thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart;
-        currentPolicyTrace.alphaChanged = value > currentPolicyTrace.alphaBefore;
-        currentPolicyTrace.disposition =
-            value >= beta ? Tuning::PolicyTraceDisposition::SearchedCutoff
-            : value > currentPolicyTrace.alphaBefore
-                ? Tuning::PolicyTraceDisposition::SearchedAlphaImprovement
-                : Tuning::PolicyTraceDisposition::SearchedFailLow;
-        if (policyTraceCandidate)
-            applyDeferredPolicyTrace(*policyTraceCandidate, currentPolicyTrace);
-        else
-            deferredPolicyTrace = currentPolicyTrace;
+        storeSearchedPolicyTraceResult(
+            policyTraceCandidate,
+            currentPolicyTrace,
+            deferredPolicyTrace,
+            value,
+            beta,
+            thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart);
 #endif
 
         // Step 9. Check for a new best move

@@ -157,7 +157,7 @@ bool contains(const std::vector<Pos> &v, Pos p)
 
 MovePicker::ExtraArgs<MovePicker::MAIN> mainArgs(Pos ttMove, bool pass, bool attackOrder = false)
 {
-    return {ttMove, Search::MoveHistoryScoring {}, false, 1.0f, pass, attackOrder};
+    return {ttMove, Search::MoveHistoryScoring {}, false, false, 1.0f, pass, attackOrder};
 }
 
 void resetProtocolState(Rule rule, const std::vector<Pos> &moves)

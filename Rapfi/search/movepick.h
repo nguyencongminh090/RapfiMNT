@@ -53,14 +53,18 @@ public:
     [[nodiscard]] Pos operator()();
 
     /// Whether evaluator-policy search heuristics may use this picker's scores.
-    /// Classical scoring leaves this false; forced one-hot normalization also sets it.
+    /// Only a score from the policy evaluator enables these heuristics.
     bool hasPolicyScore() const { return hasPolicy; }
     /// Whether this movepicker computes normalized policy score.
     bool hasNormalizedPolicy() const { return useNormalizedPolicy; }
-    /// Get the normalized policy in [0,1] of current move. Use after enable normalized policy.
-    float curMoveNormalizePolicy() const { return curPolicy; }
-    /// Get adjusted score of current move.
-    Score curMoveScore() const { return curScore; }
+    /// Normalized prior of the last generated move, when normalization was requested.
+    float curMoveNormalizePolicy() const
+    {
+        assert(useNormalizedPolicy);
+        return lastMove ? lastMove->policy : 0.0f;  // no entry: a VCN defender pass
+    }
+    /// Adjusted ordering score, or zero for a position-only or TT move.
+    Score curMoveScore() const { return lastMove ? lastMove->score : 0; }
 #ifdef POLICY_TRAINING
     Tuning::PolicyTraceEvent     *policyTraceEvent() { return traceEvent.get(); }
     Tuning::PolicyTraceCandidate *policyTraceCandidate(Pos move);
@@ -79,7 +83,10 @@ private:
     };
 
     template <PickType T, typename Pred>
-    Pos pickNextMove(Pred);
+    Pos pickNextMove(ScoredMove *stop, Pred);
+    template <ScoreType T>
+    auto orderingScorer(Color self, bool trace);
+    ScoredMove *generateClassicalMain();
     template <ScoreType T>
     void scoreAllMoves();
     /// Score all generated moves and partial-sort them best-first: by policy when
@@ -105,15 +112,14 @@ private:
     bool               generatePassMove;  ///< VCN defender: offer Pos::PASS before board moves
     bool               fullBoardVCF;      ///< VCN VC4 attacker: QVCF fours from the whole board
     bool               vcnAttackOrder;    ///< VCN attacker: threat-strength ordering in MAIN
+    bool               useSmallPolicy = false;
     bool               hasPolicy;
     bool               useNormalizedPolicy;
     // BUG: stored but not yet applied - scoreAllMoves() calls applySoftmax() at the
     // default temperature 1.0. Keep the plumbing; wiring it is a pending (SPRT-gated) fix.
-    float       normalizedPolicyTemp;
-    Score       curScore;
-    Score       maxPolicyScore;
-    float       curPolicy;
-    ScoredMove *curMove, *endMove;
+    float             normalizedPolicyTemp;
+    const ScoredMove *lastMove = nullptr;
+    ScoredMove       *curMove, *endMove;
     ScoredMove  moves[MAX_MOVES];
 #ifdef POLICY_TRAINING
     bool                                      traceEligible;
@@ -134,6 +140,7 @@ struct MovePicker::ExtraArgs<MovePicker::MAIN>
 {
     Pos                ttMove;
     MoveHistoryScoring historyScoring;
+    bool               useSmallPolicy       = false;
     bool               useNormalizedPolicy  = false;
     float              normalizedPolicyTemp = 1.0f;
     /// Offer Pos::PASS as an early move for the VCN defender (never against a five).

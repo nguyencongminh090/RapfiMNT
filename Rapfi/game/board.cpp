@@ -30,9 +30,43 @@
 #include <algorithm>
 #include <cstring>  // for std::memset
 #include <iomanip>
+#include <simde/x86/avx2.h>
 #include <sstream>
 
 namespace {
+
+// Compare the packed pair against all bins at once. The low half classifies black's low
+// nibble, and the high half classifies white's high nibble. A match contributes -1.
+simde__m256i patternMatches(uint8_t pair)
+{
+    const auto masks = simde_mm256_set_m128i(simde_mm_set1_epi8(-16), simde_mm_set1_epi8(15));
+    alignas(32) static constexpr uint8_t bins[32] = {
+        0, 1,  2,  3,  4,  5,  6,  7,   8,   9,   10,  11,  12,  13,  14,  15,
+        0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240,
+    };
+    return simde_mm256_cmpeq_epi8(
+        simde_mm256_and_si256(simde_mm256_set1_epi8(int8_t(pair)), masks),
+        simde_mm256_load_si256(reinterpret_cast<const simde__m256i *>(bins)));
+}
+
+void publishPatternCounts(uint16_t (&counts)[PATTERN4_NB],
+                          const uint16_t (&parent)[PATTERN4_NB],
+                          simde__m128i delta)
+{
+    // Widen the two ends of the array separately.
+    // The overlapping lanes read the immutable parent and therefore produce identical totals.
+    static_assert(8 <= PATTERN4_NB && PATTERN4_NB <= 16);
+    constexpr int tail  = PATTERN4_NB - 8;
+    const auto    first = simde_mm_cvtepi8_epi16(delta);
+    const auto    last  = simde_mm_cvtepi8_epi16(simde_mm_srli_si128(delta, tail));
+    const auto    add   = [](uint16_t *out, const uint16_t *in, simde__m128i d) {
+        const auto previous = simde_mm_loadu_si128(reinterpret_cast<const simde__m128i *>(in));
+        simde_mm_storeu_si128(reinterpret_cast<simde__m128i *>(out),
+                              simde_mm_add_epi16(previous, d));
+    };
+    add(counts, parent, first);
+    add(counts + tail, parent + tail, last);
+}
 
 /// Recompute the Pattern4 histogram by scanning every empty cell and check it against the
 /// incrementally-maintained p4Count in the current StateInfo. Also cross-checks the empty-cell
@@ -91,20 +125,44 @@ Board::Board(int boardSize, CandidateRange candRange)
     candStencil.build(candidateRange, candidateRangeSize);
 }
 
-Board::Board(const Board &other, Search::SearchThread *thread)
+Board::Board(const Board &other, Search::SearchThread *thread, const Board *previous)
     : boardSize(other.boardSize)
     , boardCellCount(other.boardCellCount)
-    , moveCount(other.moveCount)
-    , passCount {other.passCount[0], other.passCount[1]}
-    , currentSide(other.currentSide)
-    , currentZobristKey(other.currentZobristKey)
-    , candidateRange(other.candidateRange)
-    , candidateRangeSize(other.candidateRangeSize)
-    , candAreaExpandDist(other.candAreaExpandDist)
+    , stateInfos(std::make_unique<StateInfo[]>(1 + boardCellCount * 2))
+    , moveRestores(std::make_unique<MoveRestore[]>(1 + boardCellCount * 2))
+    , candJournal(std::make_unique<CandJournalEntry[]>(CAND_JOURNAL_CAPACITY))
     , evaluator_(thread ? thread->evaluator.get() : nullptr)
     , thisThread_(thread)
 {
-    candStencil.build(candidateRange, candidateRangeSize);
+    copyPositionData(other);
+    if (evaluator_
+        && !(previous && previous->evaluator() == evaluator_
+             && evaluator_->tryContinueRoot(*previous, *this)))
+        evaluator_->syncWithBoard(*this);
+}
+
+void Board::copyPositionFrom(const Board &other)
+{
+    if (this == &other)
+        return;
+    copyPositionData(other);
+    if (evaluator_)
+        evaluator_->syncWithBoard(*this);
+}
+
+void Board::copyPositionData(const Board &other)
+{
+    assert(boardSize == other.boardSize);
+
+    moveCount          = other.moveCount;
+    passCount[BLACK]   = other.passCount[BLACK];
+    passCount[WHITE]   = other.passCount[WHITE];
+    currentSide        = other.currentSide;
+    currentZobristKey  = other.currentZobristKey;
+    candidateRange     = other.candidateRange;
+    candidateRangeSize = other.candidateRangeSize;
+    candAreaExpandDist = other.candAreaExpandDist;
+    candStencil        = other.candStencil;
     std::copy_n(&other.pattern2xs[0][0], FULL_BOARD_CELL_COUNT * 4, &pattern2xs[0][0]);
     std::copy_n(other.pattern4x2, FULL_BOARD_CELL_COUNT, pattern4x2);
     std::copy_n(other.bitKey0, arraySize(bitKey0), bitKey0);
@@ -114,20 +172,13 @@ Board::Board(const Board &other, Search::SearchThread *thread)
     onBoardBB = other.onBoardBB;
     emptyBB   = other.emptyBB;
 
-    stateInfos   = std::make_unique<StateInfo[]>(1 + boardCellCount * 2);
-    moveRestores = std::make_unique<MoveRestore[]>(1 + boardCellCount * 2);
     // Only copy stateinfo in [0, moveCount]
     std::copy_n(other.stateInfos.get(), 1 + moveCount, stateInfos.get());
     std::copy_n(other.moveRestores.get(), 1 + moveCount, moveRestores.get());
 
-    candJournal  = std::make_unique<CandJournalEntry[]>(CAND_JOURNAL_CAPACITY);
     candidatesBB = other.candidatesBB;
     journalTop   = other.journalTop;
     std::copy_n(other.candJournal.get(), other.journalTop, candJournal.get());
-
-    // Sync evaluator state with board state
-    if (evaluator_)
-        evaluator_->syncWithBoard(*this);
 }
 
 template <Rule R>
@@ -248,11 +299,11 @@ void Board::move(Pos pos)
     flipBitKey(pos, currentSide);
     emptyBB.clear(pos);
 
+    static_assert(8 * PatternConfig::HalfLineLen<R> + 1 <= INT8_MAX);
+    auto     histogram                  = simde_mm256_setzero_si256();
     Value    deltaValueBlack            = VALUE_ZERO;
     int      f4CountBeforeMove[SIDE_NB] = {p4Count(BLACK, B_FLEX4), p4Count(WHITE, B_FLEX4)};
     int      restoreIdx                 = 0;
-    uint64_t touchedMask                = 0;
-    int      stepIdx                    = 0;
 
     // Placing a stone only changes the line patterns of the cells within L steps of `pos` along
     // each of the 4 directions. We walk those cells from i=-L to i=+L (skipping i=0, the stone
@@ -269,7 +320,7 @@ void Board::move(Pos pos)
         rotr(bitKey3[FULL_BOARD_SIZE - 1 - x + y], 2 * (x - 2 * L)),
     };
 
-    for (int i = -L; i <= L; i += 1 + (i == -1), stepIdx++) {
+    for (int i = -L; i <= L; i += 1 + (i == -1)) {
         for (int dir = 0; dir < 4; dir++) {
             Pos posi = pos + DIRECTION[dir] * i;
             // Current cell's 2-bit occupancy code sits at bit offset 2L of the pre-rotated
@@ -295,12 +346,9 @@ void Board::move(Pos pos)
                 continue;
             }
 
-            // Save the cell's pre-update line pattern and pattern4 pair so undo() can
-            // restore them verbatim, and mark this walk slot in the touched mask.
-            restore.cells[restoreIdx].pattern2x    = oldP2x;
-            restore.cells[restoreIdx].pattern4Pair = p4Pair;
-            restoreIdx++;
-            touchedMask |= uint64_t(1) << (stepIdx * 4 + dir);
+            // Save the destination with both old pattern bytes for a linear replay in undo.
+            static_assert(FULL_BOARD_CELL_COUNT * 4 <= 1u << 16);
+            restore.cells[restoreIdx++] = {uint16_t(int(posi) * 4 + dir), oldP2x, p4Pair};
 
             p2x[dir] = newP2x;
 
@@ -331,11 +379,11 @@ void Board::move(Pos pos)
 
             Pattern4 p4Black = cpBlack.pattern4();
             Pattern4 p4White = cpWhite.pattern4();
-            st.p4Count[BLACK][p4Pair & 0xF]--;
-            st.p4Count[WHITE][p4Pair >> 4]--;
-            st.p4Count[BLACK][p4Black]++;
-            st.p4Count[WHITE][p4White]++;
-            pattern4x2[posi] = packP4Pair(p4Black, p4White);
+            const uint8_t newPair = packP4Pair(p4Black, p4White);
+            histogram             = simde_mm256_add_epi8(
+                histogram,
+                simde_mm256_sub_epi8(patternMatches(p4Pair), patternMatches(newPair)));
+            pattern4x2[posi] = newPair;
 
             st.setLastPattern4(BLACK, p4Black, posi);
             st.setLastPattern4(WHITE, p4White, posi);
@@ -347,7 +395,7 @@ void Board::move(Pos pos)
         bitKey[2] >>= shamt;
         bitKey[3] >>= shamt;
     }
-    restore.touchedMask = touchedMask;
+    restore.count = uint8_t(restoreIdx);
 
     // The placed cell is no longer empty: drop its own (now stale) value and p4 contributions
     // that were folded in above. Its pattern2x entries are frozen at their valid empty-cell
@@ -356,15 +404,20 @@ void Board::move(Pos pos)
         const auto [pcodeBlack, pcodeWhite] = pcodePair(pos);
         st.valueBlack += deltaValueBlack - Evaluation::getValueBlack(R, pcodeBlack, pcodeWhite);
     }
-    st.p4Count[BLACK][pattern4x2[pos] & 0xF]--;
-    st.p4Count[WHITE][pattern4x2[pos] >> 4]--;
+    const StateInfo &parent = stateInfos[moveCount - 1];
+    histogram               = simde_mm256_add_epi8(histogram, patternMatches(pattern4x2[pos]));
+    publishPatternCounts(st.p4Count[BLACK],
+                         parent.p4Count[BLACK],
+                         simde_mm256_castsi256_si128(histogram));
+    publishPatternCounts(st.p4Count[WHITE],
+                         parent.p4Count[WHITE],
+                         simde_mm256_extracti128_si256(histogram, 1));
 
     if (MT != MoveType::NO_EVAL_MULTI)
         currentSide = ~currentSide;
 
     assert(checkP4(this));
     assert(restoreIdx <= int(arraySize(restore.cells)));
-    assert(restoreIdx == popcount(touchedMask));
 
     // Mark the new stone's candidate neighborhood in the board-level candidate bitboard,
     // journaling the 0->1 transitions so undo() can rewind them.
@@ -433,29 +486,17 @@ void Board::undo()
     emptyBB.set(lastPos);
 
     moveCount--;
-    const MoveRestore &restore    = moveRestores[moveCount];
-    int                restoreIdx = 0;
-
-    // Restore exactly the cells move() recorded: each set bit of touchedMask encodes a walk
-    // slot (step*4 + dir), mapped back to its Pos via the walk's step offsets. Entries are
-    // stored compactly in walk order, so entry k pairs with the mask's k-th set bit — no
-    // bitkey window, table lookup, or emptyBB scan needed.
-    constexpr int L = PatternConfig::HalfLineLen<R>;
-    // Walk steps cover i = -L..-1 then +1..+L, so step k maps to offset k-L (k < L) or k-L+1.
-    for (uint64_t mask = restore.touchedMask; mask;) {
-        const int slot = pop_lsb(mask);
-        const int step = slot >> 2, dir = slot & 3;
-        const int i    = step < L ? step - L : step - L + 1;
-        Pos       posi = lastPos + DIRECTION[dir] * i;
+    const MoveRestore &restore = moveRestores[moveCount];
+    assert(restore.count <= arraySize(restore.cells));
+    for (int i = 0; i < restore.count; ++i) {
+        const CellRestore &cell = restore.cells[i];
+        const Pos          posi {int16_t(cell.target >> 2)};
         assert(emptyBB.test(posi));
-
-        pattern2xs[posi][dir] = restore.cells[restoreIdx].pattern2x;
-        pattern4x2[posi]      = restore.cells[restoreIdx].pattern4Pair;
-        restoreIdx++;
+        pattern2xs[posi][cell.target & 3] = cell.pattern2x;
+        pattern4x2[posi]                  = cell.pattern4Pair;
     }
 
     assert(checkP4(this));
-    assert(restoreIdx <= int(arraySize(restore.cells)));
     // Journal round-trip invariant: the rewind above restored the dying ply's anchor.
     assert(journalTop == stateInfos[moveCount + 1].journalStart);
 
@@ -512,41 +553,24 @@ bool Board::checkForbiddenPoint(Pos pos) const
         if (p != F3 && p != F3S)  // p must be one of F3, F3S
             continue;
 
-        Pos posi = pos;
-        for (int i = 0; i < MaxFindDist; i++) {
-            posi -= DIRECTION[dir];
+        auto completesThree = [&](Direction step) {
+            Pos posi = pos;
+            for (int i = 0; i < MaxFindDist; i++) {
+                posi += step;
 
-            if (Color piece = get(posi); piece == EMPTY) {
-                if (pattern4(posi, BLACK) == B_FLEX4 || pattern(posi, BLACK, dir) == F5
-                    || pattern4(posi, BLACK) == FORBID && pattern(posi, BLACK, dir) == F4
-                           && !checkForbiddenPoint(posi)) {
-                    winByThree++;
-                    goto next_direction;
-                }
-                break;
+                Color piece = get(posi);
+                if (piece == EMPTY)
+                    return pattern4(posi, BLACK) == B_FLEX4 || pattern(posi, BLACK, dir) == F5
+                           || (pattern4(posi, BLACK) == FORBID && pattern(posi, BLACK, dir) == F4
+                               && !checkForbiddenPoint(posi));
+                if (piece != BLACK)
+                    break;
             }
-            else if (piece != BLACK)
-                break;
-        }
-        posi = pos;
-        for (int i = 0; i < MaxFindDist; i++) {
-            posi += DIRECTION[dir];
+            return false;
+        };
 
-            if (Color piece = get(posi); piece == EMPTY) {
-                if (pattern4(posi, BLACK) == B_FLEX4 || pattern(posi, BLACK, dir) == F5
-                    || pattern4(posi, BLACK) == FORBID && pattern(posi, BLACK, dir) == F4
-                           && !checkForbiddenPoint(posi)) {
-                    winByThree++;
-                    goto next_direction;
-                }
-                break;
-            }
-            else if (piece != BLACK)
-                break;
-        }
-
-    next_direction:
-        if (winByThree >= 2)
+        if ((completesThree(-1 * DIRECTION[dir]) || completesThree(DIRECTION[dir]))
+            && ++winByThree >= 2)
             break;
     }
 

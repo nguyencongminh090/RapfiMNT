@@ -126,13 +126,7 @@ struct AffineFixture
     {
         alignas(Align) std::array<int32_t, N> b {};
         std::memcpy(b.data(), biasFolded, sizeof(b));
-        simd::linear<N,
-                     N,
-                     /*SignedInput=*/true,
-                     /*Bias=*/true,
-                     /*PreReLU=*/false,
-                     /*PostReLU=*/false,
-                     /*InputBiased128=*/true>(out, input.data(), weightScrambled.data(), b.data());
+        simd::linearInputBiased128<N, N>(out, input.data(), weightScrambled.data(), b.data());
     }
 
     // Run the pre-existing unbiased signed-input path with the UNMODIFIED bias.
@@ -449,10 +443,7 @@ void starBlockLike(int8_t        output[N],
 
     alignas(Align) int32_t outi32[N];
     if (useBiasTrick)
-        simd::linear<N, N, true, true, false, false, /*InputBiased128=*/true>(outi32,
-                                                                              dotsum,
-                                                                              downwScrambled,
-                                                                              downb);
+        simd::linearInputBiased128<N, N>(outi32, dotsum, downwScrambled, downb);
     else
         simd::linear<N, N, true>(outi32, dotsum, downwScrambled, downb);
     simd::crelu<N, 128>(output, outi32);

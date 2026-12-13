@@ -901,16 +901,31 @@ std::pair<Node *, bool> allocateOrFindNode(MCTSSearcher &searcher, HashKey hash)
     return {node, didInsertion};
 }
 
+/// Admitted edges in the policy order of the root's published array.
+struct AdmittedRootEdges
+{
+    Edge    *edges[MAX_MOVES];
+    uint32_t count = 0;
+
+    AdmittedRootEdges(EdgeArray &published, const RootMoves &moves)
+    {
+        assert(published.numEdges <= MAX_MOVES);
+        for (uint32_t i = 0; i < published.numEdges; ++i)
+            if (std::find(moves.begin(), moves.end(), published[i].getMove()) != moves.end())
+                edges[count++] = &published[i];
+    }
+};
+
 /// select: select the best child node according to the selection value
 /// @param node The node to select child from, must be already expanded
 /// @return A pair of (the best child edge pointer, the child node pointer)
 ///   The child node pointer is nullptr if the edge is unexplored (has zero visit).
 ///   At root, the edge pointer is nullptr if no edge is in the root move list.
-template <bool Root>
-std::pair<Edge *, Node *> selectChild(Node &node, const Board &board, bool graphClosed)
+template <bool Root, bool Restricted>
+std::pair<Edge *, Node *>
+selectChild(Node &node, const AdmittedRootEdges *rootEdges, bool graphClosed)
 {
     assert(!node.isLeaf());
-    SearchThread *thisThread = board.thisThread();
 
     uint64_t parentVisits     = node.getVisits();
     float    parentDraw       = node.getD();
@@ -931,18 +946,17 @@ std::pair<Edge *, Node *> selectChild(Node &node, const Board &board, bool graph
     float exploredPolicySum  = 0.0f;
 
     // Iterate through all expanded children to find the best selection value
-    EdgeArray &edges = *node.getEdges();
-    uint32_t   edgeIndex;
-    for (edgeIndex = 0; edgeIndex < edges.numEdges; edgeIndex++) {
-        Edge &childEdge = edges[edgeIndex];
-        Pos   move      = childEdge.getMove();
-
-        // Skip the edge if this move is not in the root move list
-        if constexpr (Root) {
-            auto rm = std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
-            if (rm == thisThread->rootMoves.end())
-                continue;
-        }
+    EdgeArray     &edges    = *node.getEdges();
+    const uint32_t numEdges = Restricted ? rootEdges->count : edges.numEdges;
+    auto           edgeAt   = [&](uint32_t i) -> Edge             &{
+        if constexpr (Restricted)
+            return *rootEdges->edges[i];
+        else
+            return edges[i];
+    };
+    uint32_t edgeIndex;
+    for (edgeIndex = 0; edgeIndex < numEdges; edgeIndex++) {
+        Edge &childEdge = edgeAt(edgeIndex);
 
         // Get the child node of this edge
         Node *childNode = childEdge.getChild();
@@ -976,10 +990,10 @@ std::pair<Edge *, Node *> selectChild(Node &node, const Board &board, bool graph
     // Compute selection value of the first unexplored child (which will have the highest
     // policy among the rest unexplored children)
     // A closed graph (SEARCH-03) offers no unexplored edge: the playout stays in explored nodes.
-    if (edgeIndex < edges.numEdges && !graphClosed) {
+    if (edgeIndex < numEdges && !graphClosed) {
         float fpuUtility = fpuValue<Root>(node.getQ(), node.getEvalUtility(), exploredPolicySum);
 
-        Edge    &childEdge          = edges[edgeIndex];
+        Edge    &childEdge          = edgeAt(edgeIndex);
         float    childPolicy        = childEdge.getP();
         uint64_t childVisits        = 0;  // Unexplored edge must has zero edge visit
         uint32_t childVirtualVisits = 0;  // Unexplored edge must has zero virtual visit
@@ -1019,6 +1033,7 @@ generateNodeMoves(const Board &board, const SearchOptions &options, Pos *moveLis
                   MovePicker::ExtraArgs<MovePicker::MAIN> {
                       Pos::NONE,
                       {},
+                      false,
                       true,
                       PolicyTemperature,
                   });
@@ -1026,7 +1041,6 @@ generateNodeMoves(const Board &board, const SearchOptions &options, Pos *moveLis
     uint32_t numMoves = 0;
     while (Pos move = mp()) {
         assert(move != Pos::PASS);
-        assert(mp.hasPolicyScore());
         assert(mp.hasNormalizedPolicy());
         moveList[numMoves]   = move;
         policyList[numMoves] = mp.curMoveNormalizePolicy();
@@ -1232,19 +1246,46 @@ void widenNode(Node &node, const SearchOptions &options, const Board &board)
                               searcher.retiredEdgeArrays);
 }
 
+// The graph can reach one node through different move orders. Reuse only the
+// ordered prefix of the selected history that is already on the worker board.
+struct BoardPath
+{
+    Board &board;
+    Rule   rule;
+    int    rootPly;
+    Pos    moves[MAX_MOVES];
+
+    Board &materialize(int ply)
+    {
+        int current = board.ply() - rootPly;
+        int common  = 0;
+        while (common < std::min(current, ply)
+               && board.getHistoryMove(rootPly + common) == moves[common])
+            ++common;
+        for (int i = current; i > common; --i)
+            board.undo(rule);
+        for (int i = common; i < ply; ++i)
+            board.move(rule, moves[i]);
+        return board;
+    }
+};
+
 /// select and backpropagate: select the best child node and backpropagate the statistics
 /// @param node The node to search, must been already allocated.
-/// @param board The board state of this node. The board's hash must be equal to the node's.
+/// @param path The selected moves and the board at the last position consumed.
 /// @param ply The current search ply. Root node is zero.
 /// @param visits The number of new visits for this playout.
 /// @return The number of actual new visits added to this node.
-template <bool Root = false>
-uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
+template <bool Root = false, bool Restricted = false>
+uint32_t searchNode(Node                    &node,
+                    BoardPath               &path,
+                    int                      ply,
+                    uint32_t                 newVisits,
+                    const AdmittedRootEdges *rootEdges = nullptr)
 {
-    SearchThread  *thisThread = board.thisThread();
+    SearchThread  *thisThread = path.board.thisThread();
     SearchOptions &options    = thisThread->options();
     MCTSSearcher  &searcher   = static_cast<MCTSSearcher &>(*thisThread->engine.searcher());
-    assert(node.getHash() == mctsNodeKey(board, options, searcher.scratch.rootDefenderPasses));
 
     // Discard visits in this node if it is unevaluated
     uint64_t parentVisits = node.getVisits();
@@ -1278,6 +1319,8 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
 
     // Make sure the parent node is expanded before we select a child
     if (node.isLeaf()) {
+        Board &board = path.materialize(ply);
+        assert(node.getHash() == mctsNodeKey(board, options, searcher.scratch.rootDefenderPasses));
         bool noValidMove = expandNode<Root>(node, options, board, ply);
 
         // If we found that there is no valid move, we mark this node as terminal
@@ -1295,13 +1338,14 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
         bool widenNeeded = false;
 
         // Select the best edge to explore
-        auto [childEdge, childNode] = selectChild<Root>(node, board, graphClosed);
+        auto [childEdge, childNode] = selectChild<Root, Restricted>(node, rootEdges, graphClosed);
 
         // When no root edge is in the root move list, no playout can make
         // any progress, so stop the search gracefully and let the bestmove
         // selection fall back to the root move list.
         if constexpr (Root) {
             if (!childEdge) {
+                path.materialize(0);
                 thisThread->engine.stopThinking();
                 break;
             }
@@ -1317,14 +1361,16 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
             break;
         }
 
-        // Make the move to reach the child node
         Pos move = childEdge->getMove();
-        board.move(options.rule, move);
+        assert(ply < MAX_MOVES);
+        path.moves[ply] = move;
 
         // Reaching a leaf node, expand it
         bool allocatedNode = false;
         if (!childNode) {
-            HashKey hash = mctsNodeKey(board, options, searcher.scratch.rootDefenderPasses);
+            HashKey hash = mctsNodeKey(path.materialize(ply + 1),
+                                       options,
+                                       searcher.scratch.rootDefenderPasses);
             std::tie(childNode, allocatedNode) = allocateOrFindNode(searcher, hash);
 
             // Remember this child node in the edge
@@ -1335,7 +1381,7 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
         if (allocatedNode) {
             // Mark that we are now starting to visit this node
             node.beginVisit(1);
-            evaluateNode(*childNode, options, board, ply + 1);
+            evaluateNode(*childNode, options, path.board, ply + 1);
 
             // Increment child edge visit count
             childEdge->addVisits(1);
@@ -1354,7 +1400,7 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
             if (childEdgeVisits >= childNodeVisits
                 || childNodeVisits < MinTranspositionSkipVisits) {
                 node.beginVisit(newVisits);
-                uint32_t actualChildNewVisits = searchNode(*childNode, board, ply + 1, newVisits);
+                uint32_t actualChildNewVisits = searchNode(*childNode, path, ply + 1, newVisits);
                 assert(actualChildNewVisits <= newVisits);
 
                 if (actualChildNewVisits > 0) {
@@ -1380,14 +1426,11 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
             }
         }
 
-        // Undo the move
-        board.undo(options.rule);
-
-        // Add the cut moves back once the board is at this node again (SEARCH-10). The root is
-        // never cut, so it never widens.
+        // Add the cut moves back with the board at this node (SEARCH-10). The root is never
+        // cut, so it never widens.
         if constexpr (!Root) {
             if (widenNeeded)
-                widenNode(node, options, board);
+                widenNode(node, options, path.materialize(ply));
         }
 
         // Record root move's seldepth
@@ -1403,14 +1446,20 @@ uint32_t searchNode(Node &node, Board &board, int ply, uint32_t newVisits)
     return actualNewVisits;
 }
 
+struct ChildSelection
+{
+    std::vector<uint32_t> edgeIndices;
+    std::vector<float>    values, lcbValues, lcbRadius;
+};
+
 /// Bestmove-selection pass 1: fill edgeIndices/selectionValues from all
 /// expanded children of the node, accumulating their bound stats.
-/// @return Tuple of (best index, best selection value, accumulated max bound).
+/// @return Tuple of (best selection slot, best selection value, accumulated max bound).
 std::tuple<int, float, ValueBound> computeSelectionValues(const Node            &node,
                                                           std::vector<uint32_t> &edgeIndices,
                                                           std::vector<float>    &selectionValues)
 {
-    int        bestmoveIndex          = -1;
+    int        bestSlot               = -1;
     float      bestmoveSelectionValue = std::numeric_limits<float>::lowest();
     ValueBound maxBound {-VALUE_INFINITE};
 
@@ -1439,7 +1488,7 @@ std::tuple<int, float, ValueBound> computeSelectionValues(const Node            
 
         // Find the best edge with the highest selection value
         if (selectionValue > bestmoveSelectionValue) {
-            bestmoveIndex          = edgeIndices.size();
+            bestSlot               = edgeIndices.size();
             bestmoveSelectionValue = selectionValue;
         }
         edgeIndices.push_back(edgeIndex);
@@ -1449,25 +1498,24 @@ std::tuple<int, float, ValueBound> computeSelectionValues(const Node            
         maxBound |= childNode->getBound();
     }
 
-    return {bestmoveIndex, bestmoveSelectionValue, maxBound};
+    return {bestSlot, bestmoveSelectionValue, maxBound};
 }
 
 /// Bestmove-selection pass 2 (UseLCBForBestmoveSelection): fill lcbValues and
 /// give the best-LCB child a selection value bonus.
-/// @return The updated best index.
-int applyLCBSelection(const Node                  &node,
-                      const std::vector<uint32_t> &edgeIndices,
-                      std::vector<float>          &selectionValues,
-                      std::vector<float>          &lcbValues,
-                      int                          bestmoveIndex,
-                      float                        bestmoveSelectionValue)
+/// @return The updated best selection slot.
+int applyLCBSelection(const Node     &node,
+                      ChildSelection &selection,
+                      int             bestSlot,
+                      float           bestmoveSelectionValue)
 {
-    const EdgeArray &edges = *node.getEdges();
+    auto &[edgeIndices, selectionValues, lcbValues, lcbRadius] = selection;
+    const EdgeArray &edges                                     = *node.getEdges();
 
-    int   bestLCBIndex = -1;
+    int   bestLCBSlot  = -1;
     float bestLCBValue = std::numeric_limits<float>::lowest();
 
-    std::vector<float> lcbRadius;
+    lcbRadius.clear();
 
     // Compute LCB values for all selectable children and find highest LCB value
     for (size_t i = 0; i < edgeIndices.size(); i++) {
@@ -1493,17 +1541,17 @@ int applyLCBSelection(const Node                  &node,
             if (selectionValues[i] > 0
                 && selectionValues[i] >= LCBMinVisitProp * bestmoveSelectionValue
                 && lcbValues[i] > bestLCBValue) {
-                bestLCBIndex = i;
+                bestLCBSlot  = i;
                 bestLCBValue = lcbValues[i];
             }
         }
     }
 
     // Best LCB child gets a bonus on selection value
-    if (bestLCBIndex >= 0) {
-        float bestLCBSelectionValue = selectionValues[bestLCBIndex];
+    if (bestLCBSlot >= 0) {
+        float bestLCBSelectionValue = selectionValues[bestLCBSlot];
         for (size_t i = 0; i < edgeIndices.size(); i++) {
-            if (i == bestLCBIndex)
+            if (i == bestLCBSlot)
                 continue;
 
             // Compute how much the best LCB value is better than the current child
@@ -1517,17 +1565,17 @@ int applyLCBSelection(const Node                  &node,
             if (lbound > bestLCBSelectionValue)
                 bestLCBSelectionValue = lbound;
         }
-        selectionValues[bestLCBIndex] = bestLCBSelectionValue;
-        bestmoveIndex                 = bestLCBIndex;
+        selectionValues[bestLCBSlot] = bestLCBSelectionValue;
+        bestSlot                     = bestLCBSlot;
     }
 
-    return bestmoveIndex;
+    return bestSlot;
 }
 
 /// Bestmove-selection pass 3 (a proven mate exists below): reweight children to
 /// prefer the shortest proven mate.
 /// @param maxBound The bound accumulated by computeSelectionValues.
-/// @return The updated best index.
+/// @return The updated best selection slot.
 int overrideBestByMateBounds(const Node                  &node,
                              ValueBound                   maxBound,
                              const std::vector<uint32_t> &edgeIndices,
@@ -1535,7 +1583,7 @@ int overrideBestByMateBounds(const Node                  &node,
 {
     const EdgeArray &edges = *node.getEdges();
 
-    int   bestmoveIndex          = -1;
+    int   bestSlot               = -1;
     float bestmoveSelectionValue = std::numeric_limits<float>::lowest();
 
     // Make best move the one with the maximum lower bound
@@ -1553,31 +1601,31 @@ int overrideBestByMateBounds(const Node                  &node,
 
         // Find the best edge with the highest selection value
         if (selectionValues[i] > bestmoveSelectionValue) {
-            bestmoveIndex          = i;
+            bestSlot               = i;
             bestmoveSelectionValue = selectionValues[i];
         }
     }
 
-    return bestmoveIndex;
+    return bestSlot;
 }
 
 /// Bestmove-selection pass 4 (no expanded children): select from unexplored
 /// children by their raw policy prior.
-/// @return The updated best index.
+/// @return The updated best selection slot.
 int selectByRawPolicy(const Node            &node,
                       std::vector<uint32_t> &edgeIndices,
                       std::vector<float>    &selectionValues)
 {
     const EdgeArray &edges = *node.getEdges();
 
-    int   bestmoveIndex          = -1;
+    int   bestSlot               = -1;
     float bestmoveSelectionValue = std::numeric_limits<float>::lowest();
 
     for (uint32_t edgeIndex = 0; edgeIndex < edges.numEdges; edgeIndex++) {
         const Edge &childEdge   = edges[edgeIndex];
         float       childPolicy = childEdge.getP();
         if (childPolicy > bestmoveSelectionValue) {
-            bestmoveIndex          = edgeIndices.size();
+            bestSlot               = edgeIndices.size();
             bestmoveSelectionValue = childPolicy;
         }
         edgeIndices.push_back(edgeIndex);
@@ -1585,75 +1633,51 @@ int selectByRawPolicy(const Node            &node,
     }
     assert(!edgeIndices.empty());
 
-    return bestmoveIndex;
+    return bestSlot;
 }
 
-/// Select best move to play for the given node.
-/// @param node The node to compute selection value. Must be expanded.
-/// @param edgeIndices[out] The edge indices of selectable children.
-/// @param selectionValues[out] The selection values of selectable children.
-/// @param lcbValues[out] The lower confidence bound values of selectable children.
-///     Only filled when we are using LCB for selection.
-/// @param allowDirectPolicyMove If true and the node has no explored children,
-///     allow to select from those unexplored children by policy prior directly.
-/// @return The index of the best move (with highest selection value) to select.
-///     Returns -1 if there is no selectable children.
-int selectBestmoveOfChildNode(const Node            &node,
-                              std::vector<uint32_t> &edgeIndices,
-                              std::vector<float>    &selectionValues,
-                              std::vector<float>    &lcbValues,
-                              bool                   allowDirectPolicyMove)
+/// Select an expanded child, falling back to its raw prior if no child has been explored.
+int selectBestmoveOfChildNode(const Node &node, ChildSelection &selection)
 {
+    auto &[edgeIndices, selectionValues, lcbValues, lcbRadius] = selection;
     assert(!node.isLeaf());
     edgeIndices.clear();
     selectionValues.clear();
     lcbValues.clear();
 
-    auto [bestmoveIndex, bestmoveSelectionValue, maxBound] =
+    auto [bestSlot, bestmoveSelectionValue, maxBound] =
         computeSelectionValues(node, edgeIndices, selectionValues);
 
     // Compute lower confidence bound values if needed
     if (UseLCBForBestmoveSelection && !edgeIndices.empty())
-        bestmoveIndex = applyLCBSelection(node,
-                                          edgeIndices,
-                                          selectionValues,
-                                          lcbValues,
-                                          bestmoveIndex,
-                                          bestmoveSelectionValue);
+        bestSlot = applyLCBSelection(node, selection, bestSlot, bestmoveSelectionValue);
 
     // Select best check mate move if possible
     if (maxBound.lower >= VALUE_MATE_IN_MAX_PLY)
-        bestmoveIndex = overrideBestByMateBounds(node, maxBound, edgeIndices, selectionValues);
+        bestSlot = overrideBestByMateBounds(node, maxBound, edgeIndices, selectionValues);
 
-    // If we have no expanded children for selection, try select by raw policy if allowed
-    if (edgeIndices.empty() && allowDirectPolicyMove)
-        bestmoveIndex = selectByRawPolicy(node, edgeIndices, selectionValues);
+    if (edgeIndices.empty())
+        bestSlot = selectByRawPolicy(node, edgeIndices, selectionValues);
 
-    return bestmoveIndex;
+    return bestSlot;
 }
 
-/// Extract PV of the given node recursively.
-/// @param node The node to extract PV.
-/// @param pv[out] The extracted PV will be appended to this array.
-/// @param maxDepth Only extract PV within this depth.
-void extractPVOfChildNode(const Node &node, std::vector<Pos> &pv, int maxDepth = 100)
+/// Append the principal variation using scratch shared across this root's child lines.
+void extractPVOfChildNode(const Node       &node,
+                          std::vector<Pos> &pv,
+                          ChildSelection   &selection,
+                          int               maxDepth = 100)
 {
-    const Node           *curNode = &node;
-    std::vector<uint32_t> tempEdgeIndices;
-    std::vector<float>    tempSelectionValues, tempLCBValues;
+    const Node *curNode = &node;
     for (int depth = 0; depth < maxDepth; depth++) {
         if (curNode->isLeaf())
             break;
 
-        int bestmoveIndex = selectBestmoveOfChildNode(*curNode,
-                                                      tempEdgeIndices,
-                                                      tempSelectionValues,
-                                                      tempLCBValues,
-                                                      true);
-        if (bestmoveIndex < 0)
+        int bestSlot = selectBestmoveOfChildNode(*curNode, selection);
+        if (bestSlot < 0)
             break;
 
-        uint32_t         bestEdgeIndex = tempEdgeIndices[bestmoveIndex];
+        uint32_t         bestEdgeIndex = selection.edgeIndices[bestSlot];
         const EdgeArray &edges         = *curNode->getEdges();
         const Edge      &bestEdge      = edges[bestEdgeIndex];
         Pos              bestmove      = bestEdge.getMove();
@@ -1941,7 +1965,7 @@ void MCTSSearcher::search(SearchThread &th)
     assert(!graph.root->isLeaf());
 
     // A reclaim pass (SEARCH-16) may stop this thread at the top of the loop, where it holds no
-    // node or edge pointer.
+    // node or edge pointer other than the root edges below (the root is never trimmed).
     struct SafepointScope
     {
         SafepointGate &gate;
@@ -1950,8 +1974,14 @@ void MCTSSearcher::search(SearchThread &th)
     } safepointScope(safepoint);
     const bool reclaimEnabled = SearchCfg.mctsReclaimTargetPercent > 0;
 
+    // Root setup has published every edge. Reporting can reorder rootMoves but
+    // preserves each first PV move, so the worker can reuse these indices until exit.
+    EdgeArray        &edges = *graph.root->getEdges();
+    AdmittedRootEdges admitted(edges, th.rootMoves);
+    const bool        restricted = admitted.count < edges.numEdges;
+
     // Main search loop
-    std::vector<Node *> selectedPath;
+    BoardPath path {board, options.rule, board.ply(), {}};
     while (!th.engine.isTerminating()) {
         if (reclaimEnabled) {
             if (safepoint.requested())
@@ -1983,7 +2013,9 @@ void MCTSSearcher::search(SearchThread &th)
                 newNumPlayouts = maxNodesToVisit;
         }
 
-        uint32_t newNumNodes = searchNode<true>(*graph.root, board, 0, newNumPlayouts);
+        uint32_t newNumNodes =
+            restricted ? searchNode<true, true>(*graph.root, path, 0, newNumPlayouts, &admitted)
+                       : searchNode<true>(*graph.root, path, 0, newNumPlayouts);
         th.numNodes.fetch_add(newNumNodes, std::memory_order_relaxed);
 
         if (th.isMainThread()) {
@@ -2009,6 +2041,7 @@ void MCTSSearcher::search(SearchThread &th)
             }
 
             if (printRootMoves) {
+                path.materialize(0);
                 updateRootMovesData(th);
                 th.engine.ctx.printer.printRootMoves(th,
                                                       th.engine.ctx.timectl,
@@ -2017,11 +2050,14 @@ void MCTSSearcher::search(SearchThread &th)
 
             // A forced root says nothing about the attack under VCN (same exemption as AB's
             // singular-root rule in search/ab/search.cpp; SEARCH-13).
-            if (th.rootMoves.size() == 1 && !options.vcnMode.enabled()
-                && th.engine.nodesSearched() >= SearchCfg.numNodesAfterSingularRoot)
+            if (SearchCfg.numNodesAfterSingularRoot > 0 && th.rootMoves.size() == 1
+                && !options.vcnMode.enabled()
+                && th.engine.nodesSearched() >= uint64_t(SearchCfg.numNodesAfterSingularRoot))
                 th.engine.stopThinking();
         }
     }
+    // Final reporting and the next search both observe the worker at its root.
+    path.materialize(0);
 }
 
 bool MCTSSearcher::checkTimeupCondition(const TimeControl &timectl)
@@ -2289,9 +2325,8 @@ void MCTSSearcher::updateRootMovesData(SearchThread &th)
     assert(graph.root != nullptr);
     assert(!graph.root->isLeaf());
 
-    std::vector<uint32_t> edgeIndices;
-    std::vector<float>    selectionValues, lcbValues;
-    selectBestmoveOfChildNode(*graph.root, edgeIndices, selectionValues, lcbValues, true);
+    ChildSelection rootSelection, pvSelection;
+    selectBestmoveOfChildNode(*graph.root, rootSelection);
     uint32_t maxNumRootMovesToPrint =
         std::max<uint32_t>(th.options().multiPV, SearchCfg.maxNonPVRootmovesToPrint);
 
@@ -2304,8 +2339,8 @@ void MCTSSearcher::updateRootMovesData(SearchThread &th)
 
     EdgeArray &edges               = *graph.root->getEdges();
     scratch.numSelectableRootMoves = 0;
-    for (size_t i = 0; i < edgeIndices.size(); i++) {
-        uint32_t edgeIndex = edgeIndices[i];
+    for (size_t i = 0; i < rootSelection.edgeIndices.size(); i++) {
+        uint32_t edgeIndex = rootSelection.edgeIndices[i];
         Edge    &childEdge = edges[edgeIndex];
         Pos      move      = childEdge.getMove();
 
@@ -2333,15 +2368,15 @@ void MCTSSearcher::updateRootMovesData(SearchThread &th)
                 scratch.numSelectableRootMoves++;
             }
             rm->numNodes = childEdge.getVisits();
-            extractPVOfChildNode(*childNode, rm->pv);
+            extractPVOfChildNode(*childNode, rm->pv, pvSelection);
         }
         else {
             rm->numNodes = 0;
         }
         rm->policyPrior = childEdge.getP();
-        rm->lcbValue =
-            i < lcbValues.size() ? lcbValues[i] : std::numeric_limits<float>::quiet_NaN();
-        rm->selectionValue = selectionValues[i];
+        rm->lcbValue       = i < rootSelection.lcbValues.size() ? rootSelection.lcbValues[i]
+                                                                : std::numeric_limits<float>::quiet_NaN();
+        rm->selectionValue = rootSelection.values[i];
     }
 
     // If we do not have any visited children, display all of them to show policy

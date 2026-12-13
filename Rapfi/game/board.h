@@ -26,6 +26,7 @@
 #include "candarea.h"
 #include "pattern.h"
 
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <memory>
@@ -133,8 +134,13 @@ public:
     /// Clone a board from another and bind a search thread to the clone.
     /// @param other Board object to clone from.
     /// @param thread Search thread to bind (nullptr for no binding).
-    explicit Board(const Board &other, Search::SearchThread *thread);
+    explicit Board(const Board          &other,
+                   Search::SearchThread *thread,
+                   const Board          *previous = nullptr);
     Board(const Board &) = delete;
+
+    /// Replace the position from a same-size board, retaining the destination thread binding.
+    void copyPositionFrom(const Board &other);
 
     // ------------------------------------------------------------------------
     // board modifier (and dynamic dispatch version)
@@ -198,6 +204,16 @@ public:
         assert(pos >= 0 && pos < FULL_BOARD_CELL_COUNT);
         assert(side == BLACK || side == WHITE);
         return Pattern4((pattern4x2[pos] >> (4 * side)) & 0xF);
+    }
+
+    /// Read consecutive packed Pattern4 pairs, with black in the low nibble of each byte.
+    template <size_t N>
+    std::array<uint8_t, N> pattern4Pairs(Pos first) const
+    {
+        assert(first >= 0 && size_t(first) + N <= FULL_BOARD_CELL_COUNT);
+        std::array<uint8_t, N> pairs;
+        std::memcpy(pairs.data(), pattern4x2 + first, N);
+        return pairs;
     }
 
     /// Line-level pattern of one side at pos in direction dir.
@@ -397,20 +413,21 @@ public:
     std::string trace(Rule rule) const;
 
 private:
+    void copyPositionData(const Board &other);
     /// State needed to restore one changed cell without table lookups.
     struct CellRestore
     {
+        uint16_t  target;        ///< Padded Pos in the upper bits, direction in the low two bits.
         Pattern2x pattern2x;     ///< Pre-update line pattern of the changed direction.
         uint8_t   pattern4Pair;  ///< Pre-update packed pattern4 nibbles (both sides).
     };
     /// A move walks at most 2*5 cells in each of four directions.
     static constexpr int MAX_CELL_RESTORES = 40;
 
-    /// Compact restore record for one move. `touchedMask` maps each saved cell back to its
-    /// (step*4 + direction) walk slot; cells whose Pattern2x byte did not change are omitted.
+    /// Only cells whose directional pattern changed enter the restore list.
     struct MoveRestore
     {
-        uint64_t    touchedMask;
+        uint8_t     count;
         CellRestore cells[MAX_CELL_RESTORES];
     };
 

@@ -178,11 +178,25 @@ set(CORE_SOURCES
     core/platform.cpp
     core/version.cpp
 
+    database/dbarena.cpp
     database/dbclient.cpp
     database/dbconfig.cpp
+    database/dbkeycodec.cpp
+    database/dbsweep.cpp
     database/dbutils.cpp
     database/dbtypes.cpp
+    database/dbwal.cpp
+    database/dbwriterlock.cpp
+    database/durablefile.cpp
+    database/nativeexchange.cpp
+    database/nativeformat.cpp
+    database/nativemanifest.cpp
+    database/nativerun.cpp
+    database/randomaccessfile.cpp
+    database/rapfidbstorage.cpp
     database/renlib.cpp
+    database/yxdbcompressor.cpp
+    database/yxdbformat.cpp
     database/yxdbstorage.cpp
 
     eval/classicalpolicy.cpp
@@ -260,14 +274,28 @@ set(HEADERS
     core/version.h
 
     database/cache.h
+    database/dbarena.h
     database/dbclient.h
     database/dbconfig.h
+    database/dbkeycodec.h
     database/dbstorage.h
+    database/dbsweep.h
     database/dbtypes.h
     database/dbutils.h
-    database/parallelwalk.h
+    database/dbwal.h
+    database/dbwriterlock.h
+    database/durablefile.h
+    database/nativeexchange.h
+    database/nativeformat.h
+    database/nativemanifest.h
+    database/nativerun.h
+    database/randomaccessfile.h
+    database/rapfidbstorage.h
     database/renlib.h
+    database/yxdbcompressor.h
+    database/yxdbformat.h
     database/yxdbstorage.h
+    database/yxdbwire.h
 
     eval/classicalpolicy.h
     eval/eval.h
@@ -276,6 +304,7 @@ set(HEADERS
     eval/mix9svqnnue.h
     eval/mix10nnue.h
     eval/mixcommon.h
+    eval/mixevaluator.h
     eval/scoretables.h
     eval/simd/activation.h
     eval/simd/isa.h
@@ -292,6 +321,7 @@ set(HEADERS
     game/scopedmove.h
     game/wincheck.h
 
+    tuning/crc32.h
     tuning/dataentry.h
     tuning/dataformat.h
     tuning/dataset.h
@@ -388,6 +418,11 @@ if(EMSCRIPTEN)
         "-s IMPORTED_MEMORY=1 "
         "-s STACK_SIZE=2MB "
     )
+
+    if(EMSCRIPTEN_VERSION VERSION_GREATER_EQUAL "6.0.2")
+        # Keep heap views fixed-length for TextDecoder; Wasm memory may still grow.
+        string(CONCAT EMCC_FLAGS ${EMCC_FLAGS} "-s GROWABLE_ARRAYBUFFERS=0 ")
+    endif()
 
     # get the list of files to preload
     file(READ ${NETWORKS_DIR}/wasm_preloads.txt PRELOADS)

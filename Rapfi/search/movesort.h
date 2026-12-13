@@ -47,14 +47,16 @@ void radixSortByScore(ScoredMove *begin, size_t n);
 void insertionBranchByScore(ScoredMove *begin, size_t n, Score limit);
 #endif
 
+/// Lists up to this size take fastPartialSort's insertion branch.
+inline constexpr size_t InsertionSortLimit = MAX_MOVES / 4;
+
 /// Partial sort the move list up to the score limit. It dynamiclly decides
 /// which sorting algorithm to use based on how many moves are in the list.
 template <typename Comparator>
 void fastPartialSort(ScoredMove *begin, ScoredMove *end, Score limit, Comparator comp)
 {
     // heuristic values
-    constexpr size_t InsertionSortLimit = MAX_MOVES / 4;
-    constexpr size_t SortLimit          = MAX_MOVES * 2 / 3;
+    constexpr size_t SortLimit = MAX_MOVES * 2 / 3;
 
     size_t nMoves = end - begin;
     if (nMoves <= InsertionSortLimit) {

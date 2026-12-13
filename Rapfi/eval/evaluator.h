@@ -68,9 +68,7 @@ private:
 /// AccLevel represents the accuracy level of the model's evaluation.
 /// Lower level means higher accuracy and slower evaluation speed,
 /// while higher level means lower accuracy and faster evaluation speed.
-/// Note: intentional scaffolding for future accuracy levels -- no evaluator
-/// consumes the level yet (mix10's small/large heads are the natural first
-/// consumer), so all implementations currently ignore it. Not dead code.
+/// Evaluators with a single head use it at every level.
 enum AccLevel {
     ACC_LEVEL_BEST = 0,
     ACC_LEVEL_HIGH = 1,
@@ -159,6 +157,8 @@ public:
     /// This is implemented as initEmptyBoard() as well as a sequence of beforeMove()
     /// and afterMove() by default.
     virtual void syncWithBoard(const Board &board);
+    /// Optionally synchronize from a worker's previous root. On failure the caller fully syncs.
+    virtual bool tryContinueRoot(const Board &previous, const Board &next) { return false; }
 
     /// Evaluates value for current side to move with the specified level of accuracy.
     virtual ValueType evaluateValue(const Board &board, AccLevel level = ACC_LEVEL_BEST) = 0;

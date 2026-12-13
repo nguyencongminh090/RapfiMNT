@@ -442,7 +442,7 @@ MoveList referenceMoves(const Board &board, Rule rule)
 {
     MovePicker mp(rule,
                   board,
-                  MovePicker::ExtraArgs<MovePicker::MAIN> {Pos::NONE, {}, true, PolicyTemperature});
+                  MovePicker::ExtraArgs<MovePicker::MAIN> {Pos::NONE, {}, false, true, PolicyTemperature});
     MoveList   l;
     while (Pos move = mp()) {
         l.moves.push_back(move);
@@ -2333,7 +2333,8 @@ void mctsVcn_vc2_quietRoot_noPassInPvAndNoProvenWin()
 
 // ----------------------------------------------------------------------------------------------
 // SEARCH-12: the ROOT MovePicker marks a policy on forced roots (five, flex four), which
-// Node::createEdges asserts (hasPolicyScore) for every MCTS root expansion.
+// Node::createEdges asserted (hasPolicyScore) for every MCTS root expansion until the upstream
+// test-branch sync (b8455f7), which limits hasPolicyScore to evaluator policy in MAIN pickers.
 
 /// What a ROOT picker built with a normalised policy yields: the moves in order, the policy of
 /// each (read right after the call that returned it), and the picker's two policy flags.

@@ -28,7 +28,6 @@
 #include "searchthread.h"
 
 #include <algorithm>
-#include <optional>
 #include <array>
 #include <limits>
 #include <cstddef>
@@ -58,6 +57,7 @@ enum Stages {
     DEFENDB4F3_MOVES,
     QVCF_TT,
     QVCF_MOVES,
+    MAIN_REMAINDER,
     ALLMOVES,
 };
 
@@ -82,9 +82,8 @@ ScoredMove *generateDefendB4F3Moves(Rule rule, const Board &board, ScoredMove *m
 /// Make the first current move to have policy = 1.0f and the rest to have policy = 0.0f.
 void markFirstMoveOneHot(ScoredMove *curMove, ScoredMove *endMove)
 {
-    curMove->policy = 1.0f;
-    for (auto *m = curMove + 1; m < endMove; ++m)
-        m->policy = 0.0f;
+    for (auto *m = curMove; m != endMove; ++m)
+        m->policy = m == curMove ? 1.0f : 0.0f;
 }
 
 }  // namespace
@@ -283,6 +282,7 @@ MovePicker::MovePicker(Rule rule, const Board &board, ExtraArgs<MovePicker::MAIN
     , generatePassMove(args.generatePassMove)
     , fullBoardVCF(false)
     , vcnAttackOrder(args.vcnAttackOrder)
+    , useSmallPolicy(args.useSmallPolicy)
     , hasPolicy(false)
     , useNormalizedPolicy(args.useNormalizedPolicy)
     , normalizedPolicyTemp(args.normalizedPolicyTemp)
@@ -296,7 +296,8 @@ MovePicker::MovePicker(Rule rule, const Board &board, ExtraArgs<MovePicker::MAIN
     // A TT probe can decode Pos::PASS from an aliased empty entry. PASS does
     // not address a board cell, so normalize it to NONE before any pattern
     // lookup (isLegal alone would accept it as a passable move).
-    if (args.ttMove == Pos::PASS)
+    // A normalized pick must come from the generated list to receive its prior.
+    if (args.useNormalizedPolicy || args.ttMove == Pos::PASS)
         args.ttMove = Pos::NONE;
 
     if (board.p4Count(oppo, A_FIVE)) {
@@ -381,16 +382,16 @@ MovePicker::MovePicker(Rule rule, const Board &board, ExtraArgs<MovePicker::QVCF
 /// Selected move is recorded in curMoves. It never returns the TT move.
 /// If there is no move left, it returns Pos::NONE.
 template <MovePicker::PickType T, typename Pred>
-Pos MovePicker::pickNextMove(Pred filter)
+Pos MovePicker::pickNextMove(ScoredMove *stop, Pred filter)
 {
     bool forbidden = rule == Rule::RENJU && board.sideToMove() == BLACK;
 
-    while (curMove < endMove) {
+    while (curMove < stop) {
         if constexpr (T == Best)
             // ScoreComparator orders best-first, so the best remaining move is the
             // *minimum* under it. (max_element here would deliver worst-first.)
             std::swap(*curMove,
-                      *std::min_element(curMove, endMove, ScoredMove::ScoreComparator {}));
+                      *std::min_element(curMove, stop, ScoredMove::ScoreComparator {}));
 
         const bool isTtMove    = curMove->pos == ttMove;
         const bool isForbidden = forbidden && board.checkForbiddenPoint(curMove->pos);
@@ -418,9 +419,7 @@ Pos MovePicker::pickNextMove(Pred filter)
         }
 #endif
         if (accepted) {
-            curScore = curMove->score;
-            if (useNormalizedPolicy)
-                curPolicy = curMove->policy;
+            lastMove = curMove;
             return *curMove++;
         }
 
@@ -445,111 +444,140 @@ constexpr int vcnThreatBonus(Pattern4 p4)
     return 0;
 }
 
-/// Score all remaining moves according to score type.
-template <MovePicker::ScoreType Type>
-void MovePicker::scoreAllMoves()
+/// Compute the raw policy score before applying history and countermove bonuses.
+static Score classicalMoveScore(const Evaluation::ClassicalPolicyScorer &scorer,
+                                const Board                             &board,
+                                Color                                    self,
+                                Pos                                      pos)
 {
-    using Evaluation::Evaluator;
-    using Evaluation::PolicyBuffer;
-    using PolicyBufferStorage = std::aligned_storage_t<sizeof(PolicyBuffer), alignof(PolicyBuffer)>;
+    const auto [black, white] = board.pcodePair(pos);
+    return scorer.score(black, white, board.pattern4(pos, self), board.pattern4(pos, ~self));
+}
 
-    PolicyBufferStorage policyBufferStorage;
-    Color               self = board.sideToMove(), oppo = ~self;
-    PolicyBuffer       *policyBuf = reinterpret_cast<PolicyBuffer *>(&policyBufferStorage);
-    Evaluator *evaluator = board.thisThread() ? board.thisThread()->evaluator.get() : nullptr;
-    const bool useEvaluatorPolicy = bool(Type & POLICY) && evaluator;
-    std::optional<Evaluation::ClassicalPolicyScorer> classicalPolicy;
-    if (!useEvaluatorPolicy)
-        classicalPolicy.emplace(rule, board);
-#ifdef POLICY_TRAINING
-    if (!useEvaluatorPolicy)
-        beginPolicyTrace();
-#endif
-
-    if (useEvaluatorPolicy) {
-        new (policyBuf) Evaluation::PolicyBuffer(board.size());
-
-        // Set compute flag for all moves in move list
-        for (auto &m : *this)
-            policyBuf->setComputeFlag(m.pos);
-
-        evaluator->evaluatePolicy(board, *policyBuf);
-        hasPolicy      = true;
-        maxPolicyScore = std::numeric_limits<Score>::lowest() / 2;
+/// Bind the previous move's reply once for this candidate list.
+template <MovePicker::ScoreType Type>
+auto MovePicker::orderingScorer(Color self, [[maybe_unused]] bool trace)
+{
+    Pos      counterMove   = Pos::NONE;
+    Pattern4 counterMoveP4 = NONE;
+    if constexpr (bool(Type & COUNTER_MOVE)) {
+        if (historyScoring.counterMoveHistory) {
+            Pos lastMove = board.getLastMove();
+            if (board.isInBoard(lastMove)) {
+                const auto entry =
+                    (*historyScoring.counterMoveHistory)[~self][lastMove.moveIndex()].get();
+                counterMove   = entry.first;
+                counterMoveP4 = entry.second;
+            }
+        }
     }
-
-    for (auto &m : *this) {
-        int score;
-        if (useEvaluatorPolicy) {
-            score = m.rawScore = policyBuf->score(m.pos);
-            maxPolicyScore     = std::max(maxPolicyScore, m.rawScore);
-        }
-        else {
-            const auto [pcodeBlack, pcodeWhite] = board.pcodePair(m.pos);
-            score = m.rawScore = classicalPolicy->score(pcodeBlack,
-                                                        pcodeWhite,
-                                                        board.pattern4(m.pos, self),
-                                                        board.pattern4(m.pos, oppo));
-        }
-
+    return [=](ScoredMove &m) {
         int historyBonus = 0;
         if (bool(Type & MAIN_HISTORY) && historyScoring.mainHistory) {
-            if (board.pattern4(m.pos, self) >= H_FLEX3) {
-                historyBonus = (*historyScoring.mainHistory)[self][m.pos][HIST_ATTACK]
-                               * historyScoring.attackWeight / MoveHistoryScoring::WeightScale;
-            }
-            else {
-                historyBonus = (*historyScoring.mainHistory)[self][m.pos][HIST_QUIET]
-                               * historyScoring.quietWeight / MoveHistoryScoring::WeightScale;
-            }
+            auto type    = board.pattern4(m.pos, self) >= H_FLEX3 ? HIST_ATTACK : HIST_QUIET;
+            historyBonus = historyScoring.mainHistory->orderingBonus(self, m.pos, type);
         }
 
         int counterMoveBonus = 0;
-        if (bool(Type & COUNTER_MOVE) && historyScoring.counterMoveHistory) {
-            if (Pos lastMove = board.getLastMove(); board.isInBoard(lastMove)) {
-                auto [counterMove, counterMoveP4] =
-                    (*historyScoring.counterMoveHistory)[oppo][lastMove.moveIndex()].get();
-
-                if (counterMove == m.pos && counterMoveP4 <= board.pattern4(m.pos, self)) {
-                    counterMoveBonus = historyScoring.counterMoveBonus;
-                }
-            }
+        if constexpr (bool(Type & COUNTER_MOVE)) {
+            if (m.pos == counterMove && counterMoveP4 <= board.pattern4(m.pos, self))
+                counterMoveBonus = historyScoring.counterMoveBonus;
         }
 
         int threatBonus = 0;
         if (bool(Type & VCN_ATTACK))
             threatBonus = vcnThreatBonus(board.pattern4(m.pos, self));
 
-        m.score = Evaluation::clampMoveScore(score + historyBonus + counterMoveBonus + threatBonus);
+        m.score = Evaluation::clampMoveScore(m.rawScore + historyBonus + counterMoveBonus
+                                             + threatBonus);
 #ifdef POLICY_TRAINING
-        recordPolicyTraceCandidate(m, historyBonus, counterMoveBonus);
+        if (trace)
+            recordPolicyTraceCandidate(m, historyBonus, counterMoveBonus);
 #endif
+    };
+}
+
+/// Score ordinary classical candidates during generation. Keep their order for the tail sort.
+ScoredMove *MovePicker::generateClassicalMain()
+{
+    const Color                       self = board.sideToMove();
+    Evaluation::ClassicalPolicyScorer scorer(rule, board);
+    auto        scoreMove = orderingScorer<ScoreType(MAIN_HISTORY | COUNTER_MOVE)>(self, false);
+    ScoredMove *best      = moves;
+    ScoredMove *out       = moves;
+    Score       bestScore = std::numeric_limits<Score>::lowest();
+    FOR_EVERY_CAND_POS(&board, pos)
+    {
+        ScoredMove &m = *out++;
+        m.pos         = pos;
+        m.rawScore    = classicalMoveScore(scorer, board, self, pos);
+        scoreMove(m);
+        // Candidates arrive in ascending Pos order, so the first equal score wins.
+        if (m.score > bestScore) {
+            bestScore = m.score;
+            best      = &m;
+        }
+    }
+    endMove = out;
+    // A short insertion sort keeps the original first move if no score reaches zero.
+    if (size_t(out - moves) <= InsertionSortLimit && bestScore < 0)
+        return moves;
+    return best;
+}
+
+/// Score all remaining moves according to score type.
+template <MovePicker::ScoreType Type>
+void MovePicker::scoreAllMoves()
+{
+    using Evaluation::Evaluator;
+    using Evaluation::PolicyBuffer;
+    const Color self      = board.sideToMove();
+    auto        scoreMove = orderingScorer<Type>(self, true);
+
+    if constexpr (Type & POLICY) {
+        Evaluator *evaluator = board.thisThread() ? board.thisThread()->evaluator.get() : nullptr;
+        if (evaluator) {
+            PolicyBuffer policy(board.size());
+            for (auto &m : *this)
+                policy.setComputeFlag(m.pos);
+            evaluator->evaluatePolicy(board,
+                                      policy,
+                                      useSmallPolicy ? Evaluation::ACC_LEVEL_HIGH
+                                                     : Evaluation::ACC_LEVEL_BEST);
+            hasPolicy = true;
+            for (auto &m : *this) {
+                m.rawScore = policy.score(m.pos);
+                scoreMove(m);
+            }
+            if (useNormalizedPolicy) {
+                policy.applySoftmax();
+                for (auto &m : *this)
+                    m.policy = policy[m.pos];
+            }
+            return;
+        }
     }
 
-    // Compute normalized policy score if needed
-    if (useNormalizedPolicy) {
-        // Use the normalized policy if we do have policy from evaluator
-        if (hasPolicy) {
-            assert(evaluator);
-            // BUG: should pass normalizedPolicyTemp here (and use it in the raw-score
-            // fallback below); currently the softmax always runs at temperature 1.0.
-            // Wiring it changes search behavior, so it needs its own SPRT-gated change.
-            policyBuf->applySoftmax();
-            for (auto &m : *this)
-                m.policy = (*policyBuf)[m.pos];
-        }
-        // Otherwise, use the normalized raw score as policy
-        else {
-            const float scale     = 1.0f / PolicyBuffer::ScoreScale;
-            float       sumPolicy = 0;
-            for (auto &m : *this)
-                sumPolicy += m.policy = std::exp((m.rawScore - maxPolicyScore) * scale);
+    Evaluation::ClassicalPolicyScorer scorer(rule, board);
+#ifdef POLICY_TRAINING
+    beginPolicyTrace();
+#endif
+    for (auto &m : *this) {
+        m.rawScore = classicalMoveScore(scorer, board, self, m.pos);
+        scoreMove(m);
+    }
+    if (useNormalizedPolicy && begin() != end()) {
+        Score maxPolicyScore = begin()->rawScore;
+        for (const auto &m : *this)
+            maxPolicyScore = std::max(maxPolicyScore, m.rawScore);
 
-            // Divide sum policy to normalize
-            float invSumPolicy = 1 / sumPolicy;
-            for (auto &m : *this)
-                m.policy *= invSumPolicy;
-        }
+        const float scale     = 1.0f / PolicyBuffer::ScoreScale;
+        float       sumPolicy = 0;
+        for (auto &m : *this)
+            sumPolicy += m.policy = std::exp((m.rawScore - maxPolicyScore) * scale);
+        float invSumPolicy = 1.0f / sumPolicy;
+        for (auto &m : *this)
+            m.policy *= invSumPolicy;
     }
 }
 
@@ -588,8 +616,7 @@ top:
         if (generatePassMove                     // only the VCN defender may pass
             && board.getLastMove() != Pos::PASS  // never pass twice in a row
             && ttMove != Pos::PASS) {            // a pass ttMove has already been returned
-            curScore       = 0;
-            curPolicy      = 0.0f;
+            lastMove = nullptr;  // a pass has no generated entry: score 0, policy 0
             return Pos::PASS;
         }
         goto top;
@@ -599,6 +626,23 @@ top:
         assert(!board.p4Count(~board.sideToMove(), B_FLEX4));
 
         curMove = moves;
+        if (!useNormalizedPolicy && !vcnAttackOrder
+            && (!board.thisThread() || !board.thisThread()->evaluator)
+#ifdef POLICY_TRAINING
+            && (!board.thisThread() || !board.thisThread()->engine.policyTraceSession())
+#endif
+        ) {
+            // Keep generation order intact so a second inspection can reproduce the entire tail.
+            curMove = generateClassicalMain();
+            if (endMove - moves <= 1) {
+                stage = ALLMOVES;
+                goto top;
+            }
+            stage = MAIN_REMAINDER;
+            if (Pos move = pickNextMove<Next>(curMove + 1, []() { return true; }))
+                return move;
+            goto top;
+        }
         endMove = generate<ALL>(board, curMove);
         if (vcnAttackOrder)
             scoreAndSortMoves<ScoreType(MAIN_HISTORY | COUNTER_MOVE | VCN_ATTACK)>();
@@ -608,15 +652,19 @@ top:
         stage = ALLMOVES;
         goto top;
 
+    case MAIN_REMAINDER:
+        fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
+        curMove = moves + 1;
+        stage   = ALLMOVES;
+        goto top;
+
     case DEFENDFIVE_MOVES:
         assert(board.p4Count(~board.sideToMove(), A_FIVE));
 
         curMove = moves;
         endMove = !ttMove ? generate<DEFEND_FIVE>(board, moves) : moves;
-        if (useNormalizedPolicy) {
+        if (useNormalizedPolicy)
             markFirstMoveOneHot(curMove, endMove);
-            hasPolicy = true;
-        }
 
         stage = ALLMOVES;
         goto top;
@@ -673,7 +721,7 @@ top:
         stage = ALLMOVES;
         [[fallthrough]];
 
-    case ALLMOVES: return pickNextMove<Next>([]() { return true; });
+    case ALLMOVES: return pickNextMove<Next>(endMove, []() { return true; });
     }
 
     // This should never be reached, unless a bug occurs
