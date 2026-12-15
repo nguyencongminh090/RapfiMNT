@@ -1,7 +1,7 @@
 # SEARCH-17 — AB: order-dependent best thread selection with losing threads
 
-**Status:** in progress (2026-12-15). Code and unit tests done on branch `fix/pick-best-thread`;
-multi-threaded self-play not measured yet.
+**Status:** done 2026-12-15. Tests 330/330, bench unchanged, self-play shows no loss of strength
+(+1 Elo [-28, +31], 248 games). The open question in the decision note is not answered.
 
 **Class:** B (changes the move and value chosen by a multi-threaded alpha-beta search).
 
@@ -51,4 +51,22 @@ compared before their totals were complete.
 - gcc, Release, AVX512+VNNI: 330/330 tests with asserts live (11 new).
 - Bench unchanged: Nodes `17621937`, Hash `8c1f72e5`.
 - Smoke run with 5 threads (3 searches of 1 s): a best move each time.
-- Self-play: not run.
+
+### Self-play against `main` 91d9a57
+
+Standard 15x15, 4 threads, 0.5 s per move, 256 MB, clang AVX512VNNI without PGO, each opening played
+with both colours. The new engine was a build with extra code that logged the old and the new
+selection; that code is not in the repository. No time forfeits.
+
+| Run | Openings | W-L-D (new) | Elo (95%) |
+|---|---|---|---|
+| 1, stopped at 157 of 400 games (user) | `op_std_main.txt`, from the start | 39-39-79 | 0 [-33, +33] |
+| 2, 248 games | first 31 openings of that file, 4 rounds | 75-74-99 | +1 [-28, +31] |
+
+- Run 2 repeated the openings that scored 14-19-29 in run 1. The four rounds gave 19-13-30,
+  21-20-21, 16-17-29 and 19-24-19, so that score was within the noise of 62 games.
+- The move differed from the old selection in 50 of 26640 selections. In 46 of them both moves had
+  the same value; 4 were positions with both losing and non-losing threads.
+- Four cases are too few to answer the open question. It needs a test on positions close to a loss.
+- Freestyle, Renju, other thread counts and longer time controls were not tested.
+- Local scripts and logs: `build/oppo4-ab/s17_run.sh`, `s17_sel.py`, `logs/s17_*` (not in git).
