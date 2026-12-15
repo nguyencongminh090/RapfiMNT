@@ -351,6 +351,7 @@ set(HEADERS
     search/skill.h
     search/timecontrol.h
     search/vcn.h
+    search/ab/bestthread.h
     search/ab/history.h
     search/ab/parameter.h
     search/ab/searcher.h
@@ -738,6 +739,7 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
         tests/vcn_tests.cpp
         tests/movesort_tests.cpp
         tests/razor_tests.cpp
+        tests/bestthread_tests.cpp
         tests/mcts_memory_tests.cpp
         tests/mcts_visits_tests.cpp
         tests/mcts_bound_tests.cpp

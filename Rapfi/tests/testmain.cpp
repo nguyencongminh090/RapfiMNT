@@ -36,6 +36,7 @@ void runSimdLinearTests();
 void runVcnTests();
 void runMoveSortTests();
 void runRazorTests();
+void runBestThreadTests();
 void runMctsMemoryTests();
 void runMctsVisitsTests();
 void runMctsBoundTests();
@@ -72,6 +73,7 @@ int main(int argc, char *argv[])
     runVcnTests();
     runMoveSortTests();
     runRazorTests();
+    runBestThreadTests();
     runMctsMemoryTests();
     runMctsVisitsTests();
     runMctsBoundTests();

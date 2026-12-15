@@ -6,6 +6,8 @@ a matching `instruction.md` line when execution guidance exists. See
 
 ## Active
 
+- [SEARCH-17 — AB: order-dependent best thread selection with losing threads](docs/todo/SEARCH-17-best-thread-selection.md) — from upstream PR #43, plus a depth-first tie-break. Class B. Code and tests done 2026-12-15 (330/330, bench unchanged); multi-threaded self-play not measured.
+
 
 ## Done
 
