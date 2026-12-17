@@ -64,6 +64,17 @@ inline HashKey mctsNodeKey(const Board &board, const SearchOptions &options, int
            ^ Vcn::hashXor(options, mctsNodeVcnLevel(board, options, rootDefenderPasses));
 }
 
+/// Incremental child key for a non-pass MCTS edge `move` played by `sideToMove` from a node
+/// whose key is `parentKey`. MCTS graphs contain no pass edges (VCN-04), so the VCN level XOR
+/// is invariant along every edge and only the stone key and side-to-move flip change.
+inline HashKey mctsChildNodeKey(HashKey parentKey, Color sideToMove, Pos move)
+{
+    assert(sideToMove == BLACK || sideToMove == WHITE);
+    assert(move.valid() && move != Pos::PASS);
+    return parentKey ^ Hash::zobrist[sideToMove][move] ^ Hash::zobristSide[BLACK]
+           ^ Hash::zobristSide[WHITE];
+}
+
 class MCTSSearcher : public Searcher
 {
 public:

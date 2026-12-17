@@ -33,6 +33,7 @@
 #include <cstring>
 #include <type_traits>
 #include <typeinfo>
+#include <vector>
 
 
 namespace Evaluation::mix9svq {
@@ -224,6 +225,167 @@ void foldValueCornerDownInputBias(const int8_t *weight, int32_t *bias, int outSi
 #endif
 }
 
+/// EVAL-02: deterministically reorder VQMapping codebook rows in descending
+/// static hotness order (15x15 border-aware 0/1/2-stone + interior 3-stone line
+/// shape prior) and remap indices[m][s] accordingly. Uses in-place cycle
+/// permutation so load-time RSS does not spike by an 8 MiB row copy buffer.
+/// 100% lossless bijection on all 2 * ShapeNum shapes across all board sizes.
+void reorderVQCodebook(int16_t (*rows)[65536][FeatureDim], uint16_t (*indices)[ShapeNum])
+{
+    constexpr int      CodebookSize = 65536;
+    constexpr int      PriorBS      = 15;
+    constexpr int      Half         = LineShapeHalf;
+    constexpr uint64_t Weight0Stone = 10000;
+    constexpr uint64_t Weight1Stone = 200;
+    constexpr uint64_t Weight2Stone = 5;
+    constexpr uint64_t Weight3Stone = 1;
+
+    // Count how often each border-distance pair (left, right) appears on a 15x15 board
+    // for orthogonal (m = 0: dirs 0, 1) and diagonal (m = 1: dirs 2, 3) lines.
+    uint32_t mult[2][Half + 1][Half + 1] {};
+    for (int y = 0; y < PriorBS; ++y) {
+        for (int x = 0; x < PriorBS; ++x) {
+            int dx0 = std::min(x, Half);
+            int dx1 = std::min(PriorBS - 1 - x, Half);
+            int dy0 = std::min(y, Half);
+            int dy1 = std::min(PriorBS - 1 - y, Half);
+            mult[0][dx0][dx1]++;
+            mult[0][dy0][dy1]++;
+            mult[1][std::min(dx0, dy1)][std::min(dx1, dy0)]++;
+            mult[1][std::min(dx0, dy0)][std::min(dx1, dy1)]++;
+        }
+    }
+
+    std::vector<uint64_t> score(CodebookSize);
+    std::vector<uint16_t> hot;
+    hot.reserve(CodebookSize);
+    std::vector<uint16_t> perm(CodebookSize);
+    std::vector<uint16_t> invPerm(CodebookSize);
+    std::vector<uint8_t>  visited(CodebookSize);
+    std::vector<uint16_t> coldInLow;
+    std::vector<uint16_t> hotInHigh;
+
+    for (int m = 0; m < 2; ++m) {
+        std::fill(score.begin(), score.end(), uint64_t(0));
+        auto addScore = [&](uint32_t shape, uint64_t weight) {
+            assert(shape < static_cast<uint32_t>(ShapeNum));
+            score[indices[m][shape]] += weight;
+        };
+
+        for (int left = 0; left <= Half; ++left) {
+            for (int right = 0; right <= Half; ++right) {
+                const uint64_t w = mult[m][left][right];
+                if (w == 0)
+                    continue;
+
+                const uint32_t base = getBorderEncoding(left, right);
+                // Valid stone offsets dist in [-right, +left] -> dist + 5 in [5 - right, 5 + left].
+                const int lo = Half - right;
+                const int hi = Half + left;
+
+                addScore(base, Weight0Stone * w);
+
+                for (int p1 = lo; p1 <= hi; ++p1) {
+                    const uint32_t pw1 = static_cast<uint32_t>(Power3[p1]);
+                    for (uint32_t c1 = 1; c1 <= 2; ++c1) {
+                        const uint32_t s1 = base + c1 * pw1;
+                        addScore(s1, Weight1Stone * w);
+
+                        for (int p2 = p1 + 1; p2 <= hi; ++p2) {
+                            const uint32_t pw2 = static_cast<uint32_t>(Power3[p2]);
+                            addScore(s1 + 1u * pw2, Weight2Stone * w);
+                            addScore(s1 + 2u * pw2, Weight2Stone * w);
+                        }
+                    }
+                }
+
+                // 3-stone shapes on interior lines within [-3, +3] of center (positions [2, 8]).
+                if (left == Half && right == Half) {
+                    for (int p1 = Half - 3; p1 <= Half + 3; ++p1) {
+                        const uint32_t pw1 = static_cast<uint32_t>(Power3[p1]);
+                        for (uint32_t c1 = 1; c1 <= 2; ++c1) {
+                            const uint32_t s1 = base + c1 * pw1;
+                            for (int p2 = p1 + 1; p2 <= Half + 3; ++p2) {
+                                const uint32_t pw2 = static_cast<uint32_t>(Power3[p2]);
+                                for (uint32_t c2 = 1; c2 <= 2; ++c2) {
+                                    const uint32_t s2 = s1 + c2 * pw2;
+                                    for (int p3 = p2 + 1; p3 <= Half + 3; ++p3) {
+                                        const uint32_t pw3 = static_cast<uint32_t>(Power3[p3]);
+                                        addScore(s2 + 1u * pw3, Weight3Stone * w);
+                                        addScore(s2 + 2u * pw3, Weight3Stone * w);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect and sort all hot rows (score > 0) descending; ties break by original index.
+        hot.clear();
+        for (int r = 0; r < CodebookSize; ++r) {
+            if (score[r] > 0)
+                hot.push_back(static_cast<uint16_t>(r));
+        }
+        std::sort(hot.begin(), hot.end(), [&](uint16_t a, uint16_t b) {
+            return score[a] != score[b] ? score[a] > score[b] : a < b;
+        });
+
+        // Build bijection perm[newIdx] = oldIdx:
+        // - [0, numHot) receives hot rows in sorted hotness order.
+        // - Cold rows already in [numHot, 65536) remain fixed points (zero copy).
+        // - Cold rows evicted from [0, numHot) fill the slots vacated by hot rows >= numHot.
+        const int numHot = static_cast<int>(hot.size());
+        coldInLow.clear();
+        hotInHigh.clear();
+        for (int r = 0; r < numHot; ++r) {
+            perm[r] = hot[r];
+            if (score[r] == 0)
+                coldInLow.push_back(static_cast<uint16_t>(r));
+        }
+        for (int r = numHot; r < CodebookSize; ++r) {
+            if (score[r] > 0)
+                hotInHigh.push_back(static_cast<uint16_t>(r));
+            else
+                perm[r] = static_cast<uint16_t>(r);
+        }
+        assert(coldInLow.size() == hotInHigh.size());
+        for (size_t i = 0; i < hotInHigh.size(); ++i)
+            perm[hotInHigh[i]] = coldInLow[i];
+
+        for (int newIdx = 0; newIdx < CodebookSize; ++newIdx)
+            invPerm[perm[newIdx]] = static_cast<uint16_t>(newIdx);
+
+        // Permute rows[m] in place via disjoint cycles (rows_after[dst] = rows_before[perm[dst]]).
+        std::fill(visited.begin(), visited.end(), uint8_t(0));
+        alignas(64) int16_t saved[FeatureDim];
+        for (int start = 0; start < CodebookSize; ++start) {
+            if (visited[start] || perm[start] == start) {
+                visited[start] = 1;
+                continue;
+            }
+            std::memcpy(saved, rows[m][start], sizeof(saved));
+            int cur = start;
+            for (;;) {
+                visited[cur] = 1;
+                int next     = perm[cur];
+                if (next == start) {
+                    std::memcpy(rows[m][cur], saved, sizeof(saved));
+                    break;
+                }
+                std::memcpy(rows[m][cur], rows[m][next], sizeof(saved));
+                cur = next;
+            }
+        }
+
+        // Remap every shape index to the new codebook slot.
+        uint16_t *idxRow = indices[m];
+        for (int s = 0; s < ShapeNum; ++s)
+            idxRow[s] = invPerm[idxRow[s]];
+    }
+}
+
 }  // namespace Evaluation::mix9svq
 
 namespace {
@@ -240,6 +402,8 @@ struct MixWeightLoader : WeightLoader<Weight<Mapping>>
         in.read(reinterpret_cast<char *>(&w->head), sizeof(w->head));
 
         if (in && in.peek() == std::ios::traits_type::eof()) {
+            if constexpr (std::is_same_v<Mapping, VQMapping>)
+                reorderVQCodebook(w->mapping.rows, w->mapping.indices);
             preprocess(w->head);
             return w;
         }
@@ -559,19 +723,26 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
     int dPower3     = pieceColor + 1;
 
     // Update shape table and record changes
+    auto *const RESTRICT indexTablePtr = indexTable;
+    auto *const RESTRICT mapSumPtr     = mapSum;
+    auto *const RESTRICT mapConvPtr    = mapConv;
+
     const int boardSizeSub1 = boardSize - 1;
     int       newMapIdx     = maps.start.inner;
     const int center = y * boardSize + x;
     const int oldCenter = maps.inner[center];
     const int newCenter = maps.inner[center] = newMapIdx++;
     RowIndex oldCenterRow[4], newCenterRow[4];
+    multiPrefetch<sizeof(int16_t) * FeatureDim>(mapSumPtr[oldCenter].data());
     for (int dir = 0; dir < 4; ++dir) {
-        const uint32_t oldShape = indexTable[oldCenter][dir];
+        const uint32_t oldShape = indexTablePtr[oldCenter][dir];
         const uint32_t newShape = oldShape + dPower3 * Power3[5];
         assert(newShape < ShapeNum);
-        indexTable[newCenter][dir] = newShape;
+        indexTablePtr[newCenter][dir] = newShape;
         oldCenterRow[dir] = w.mapping.rowIndex(dir / 2, oldShape);
         newCenterRow[dir] = w.mapping.rowIndex(dir / 2, newShape);
+        multiPrefetch<sizeof(int16_t) * FeatureDim>(w.mapping.rows[dir / 2][oldCenterRow[dir]]);
+        multiPrefetch<sizeof(int16_t) * FeatureDim>(w.mapping.rows[dir / 2][newCenterRow[dir]]);
     }
     auto updateLines = [&](auto interior) {
         for (int dir = 0; dir < 4; dir++) {
@@ -594,9 +765,10 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
                 c.oldMapIdx              = maps.inner[innerIdx];
                 c.newMapIdx              = newMapIdx;
 
-                uint32_t oldShape     = indexTable[c.oldMapIdx][dir];
-                indexTable[newMapIdx] = indexTable[c.oldMapIdx];
-                uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + 5];
+                uint32_t oldShape        = indexTablePtr[c.oldMapIdx][dir];
+                indexTablePtr[newMapIdx] = indexTablePtr[c.oldMapIdx];
+                uint32_t newShape        = indexTablePtr[newMapIdx][dir] =
+                    oldShape + dPower3 * Power3[dist + 5];
                 assert(newShape < ShapeNum);
 
                 c.oldRowIdx = w.mapping.rowIndex(c.mappingIdx, oldShape);
@@ -611,7 +783,27 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
     else
         updateLines(std::false_type {});
 
+    // EVAL-02: prime L1/L2 with the first PrefetchLead changeTable rows before center i = -1
+    // executes (~100+ cycles ahead), then keep prefetching i + PrefetchLead in the main loop.
+    constexpr int PrefetchLead = 3;
+    const int     initPrefetch = std::min(PrefetchLead, changeCount);
+    for (int p = 0; p < initPrefetch; ++p) {
+        const OnePointChange &cp = changeTable[p];
+        multiPrefetch<sizeof(int16_t) * FeatureDim>(w.mapping.rows[cp.mappingIdx][cp.oldRowIdx]);
+        multiPrefetch<sizeof(int16_t) * FeatureDim>(w.mapping.rows[cp.mappingIdx][cp.newRowIdx]);
+    }
+
     GroupDelta vSumGroup {};
+
+    // EVAL-02: on AVX-512 (32 ZMM registers, ConvB::NumBatch == 1), keep all 9
+    // feature_dwconv_weight[0..8] vectors resident in registers across all cells
+    // instead of reloading them from memory 9x per cell (~369 reloads per move).
+    constexpr bool HoistConvWeights = (IT == simd::AVX512 && ConvB::NumBatch == 1);
+    I16Op::R       convWeights[HoistConvWeights ? 9 : 1];
+    if constexpr (HoistConvWeights) {
+        for (int k = 0; k < 9; ++k)
+            convWeights[k] = I16LS::load(w.head.feature_dwconv_weight[k]);
+    }
 
     auto accumulatePoint = [&](int xi, int yi, auto &oldFeats, auto &newFeats) {
         // Update mapConv
@@ -622,14 +814,23 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
         auto scatter = [&](auto index) {
             for (int dy = 0; dy <= 2; dy++) {
                 for (int dx = 0; dx <= 2; dx++) {
-                    auto *convWeightBase = w.head.feature_dwconv_weight[8 - dy * 3 - dx];
-                    auto *convBase       = mapConv[index(dy, dx)].data();
-                    for (int b = 0; b < ConvB::NumBatch; b++) {
-                        auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
-                        auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
-                                                     I16Op::mulhi(convW, oldFeats[b]));
-                        auto convPtr    = convBase + b * ConvB::RegWidth;
-                        I16LS::store(convPtr, I16Op::add(I16LS::load(convPtr), deltaConvF));
+                    const int kernelIdx = 8 - dy * 3 - dx;
+                    auto     *convBase  = mapConvPtr[index(dy, dx)].data();
+                    if constexpr (HoistConvWeights) {
+                        auto convW      = convWeights[kernelIdx];
+                        auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[0]),
+                                                     I16Op::mulhi(convW, oldFeats[0]));
+                        I16LS::store(convBase, I16Op::add(I16LS::load(convBase), deltaConvF));
+                    }
+                    else {
+                        auto *convWeightBase = w.head.feature_dwconv_weight[kernelIdx];
+                        for (int b = 0; b < ConvB::NumBatch; b++) {
+                            auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
+                            auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
+                                                         I16Op::mulhi(convW, oldFeats[b]));
+                            auto convPtr    = convBase + b * ConvB::RegWidth;
+                            I16LS::store(convPtr, I16Op::add(I16LS::load(convPtr), deltaConvF));
+                        }
                     }
                 }
             }
@@ -665,22 +866,22 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
         if (i < 0) {
             for (int b = 0; b < FeatB::NumBatch; ++b) {
                 const int offset = b * FeatB::RegWidth;
-                auto oldSum = I16LS::load(mapSum[oldCenter].data() + offset);
+                auto oldSum = I16LS::load(mapSumPtr[oldCenter].data() + offset);
                 auto newSum = oldSum;
                 for (int dir = 0; dir < 4; ++dir) {
                     const auto &rows = w.mapping.rows[dir / 2];
                     newSum = I16Op::sub(newSum, I16LS::load(rows[oldCenterRow[dir]] + offset));
                     newSum = I16Op::add(newSum, I16LS::load(rows[newCenterRow[dir]] + offset));
                 }
-                I16LS::store(mapSum[newCenter].data() + offset, newSum);
+                I16LS::store(mapSumPtr[newCenter].data() + offset, newSum);
                 oldFeats[b] = I16Op::max(oldSum, I16Op::setzero());
                 newFeats[b] = I16Op::max(newSum, I16Op::setzero());
             }
         }
         else {
             const OnePointChange &c = changeTable[i];
-            if (i + 1 < changeCount) {
-                const OnePointChange &cnext = changeTable[i + 1];
+            if (i + PrefetchLead < changeCount) {
+                const OnePointChange &cnext = changeTable[i + PrefetchLead];
                 multiPrefetch<sizeof(int16_t) * FeatureDim>(
                     w.mapping.rows[cnext.mappingIdx][cnext.oldRowIdx]);
                 multiPrefetch<sizeof(int16_t) * FeatureDim>(
@@ -693,10 +894,10 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y,
                     I16LS::load(w.mapping.rows[c.mappingIdx][c.oldRowIdx] + b * FeatB::RegWidth);
                 auto newMapFeat =
                     I16LS::load(w.mapping.rows[c.mappingIdx][c.newRowIdx] + b * FeatB::RegWidth);
-                oldFeats[b] = I16LS::load(mapSum[c.oldMapIdx].data() + b * FeatB::RegWidth);
+                oldFeats[b] = I16LS::load(mapSumPtr[c.oldMapIdx].data() + b * FeatB::RegWidth);
                 newFeats[b] = I16Op::sub(oldFeats[b], oldMapFeat);
                 newFeats[b] = I16Op::add(newFeats[b], newMapFeat);
-                I16LS::store(mapSum[c.newMapIdx].data() + b * FeatB::RegWidth, newFeats[b]);
+                I16LS::store(mapSumPtr[c.newMapIdx].data() + b * FeatB::RegWidth, newFeats[b]);
                 oldFeats[b] = I16Op::max(oldFeats[b], I16Op::setzero());
                 newFeats[b] = I16Op::max(newFeats[b], I16Op::setzero());
             }

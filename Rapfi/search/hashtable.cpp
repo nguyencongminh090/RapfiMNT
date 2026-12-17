@@ -35,7 +35,6 @@ static const char HashDumpMagicString[32] = "RAPFI HASH DUMP VER 001";
 
 namespace Search {
 
-static constexpr int CACHE_LINE_SIZE    = 64;
 static constexpr int ENTRIES_PER_BUCKET = 5;
 
 /// TTEntry struct is a single entry in the transposition table.
@@ -71,14 +70,29 @@ struct TTEntry
 static_assert(sizeof(TTEntry) == 12);
 
 /// TTBucket Struct contains 5 TTEntry (64 bytes), which should be fitted into one cache line.
-struct TTBucket
+/// Cache-line aligned so one probe/store touches exactly one cache line (MEM-01 / MEM-05).
+struct alignas(MemAlloc::CacheLineSize) TTBucket
 {
     TTEntry entry[ENTRIES_PER_BUCKET];
     char    _padding[4];
 };
 
-// Make sure the size of TTBucket can be fitted into one cache line
-static_assert(CACHE_LINE_SIZE % sizeof(TTBucket) == 0, "TTBucket not fitted into cache line");
+// Enforce both halves of "one bucket occupies exactly one cache line" plus exact padding accounting.
+static_assert(sizeof(TTBucket) == MemAlloc::CacheLineSize,
+              "TTBucket must be exactly one cache line");
+static_assert(alignof(TTBucket) == MemAlloc::CacheLineSize,
+              "TTBucket must be cache-line aligned");
+static_assert(ENTRIES_PER_BUCKET * sizeof(TTEntry) + sizeof(TTBucket::_padding)
+                  == sizeof(TTBucket),
+              "TTBucket has padding beyond the explicit _padding member");
+
+/// Runtime half of the cache-line alignment invariant for memory returned via `void *` allocator.
+static void assertTableIsCacheLineAligned(const TTBucket *table)
+{
+    assert((!table || reinterpret_cast<uintptr_t>(table) % alignof(TTBucket) == 0)
+           && "alignedLargePageAlloc returned memory a TTBucket cannot be placed at");
+    (void)table;
+}
 
 /// Global shared transposition table
 HashTable TT {16 * 1024};  // default size is 16 MB
@@ -132,6 +146,7 @@ void HashTable::resize(size_t hashSizeKB)
                               << " KB for transposition table.");
     }
 
+    assertTableIsCacheLineAligned(table);
     clear();
 }
 
@@ -335,6 +350,8 @@ bool HashTable::load(std::istream &inStream)
         resize(targetSizeKB);
         return false;
     }
+
+    assertTableIsCacheLineAligned(table);
 
     for (size_t i = 0; i < numBuckets; i++) {
         TTBucket &cluster = table[i];

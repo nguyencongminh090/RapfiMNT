@@ -1253,7 +1253,11 @@ struct BoardPath
     Board &board;
     Rule   rule;
     int    rootPly;
+    Color  rootSide;
     Pos    moves[MAX_MOVES];
+
+    /// Side to move at `ply` plies below the search root (MCTS graphs contain no pass edges).
+    Color sideAt(int ply) const { return Color(rootSide ^ (ply & 1)); }
 
     Board &materialize(int ply)
     {
@@ -1263,9 +1267,9 @@ struct BoardPath
                && board.getHistoryMove(rootPly + common) == moves[common])
             ++common;
         for (int i = current; i > common; --i)
-            board.undo(rule);
+            board.undo<Board::MoveType::EVALUATOR_ONLY>(rule);
         for (int i = common; i < ply; ++i)
-            board.move(rule, moves[i]);
+            board.move<Board::MoveType::EVALUATOR_ONLY>(rule, moves[i]);
         return board;
     }
 };
@@ -1320,6 +1324,7 @@ uint32_t searchNode(Node                    &node,
     // Make sure the parent node is expanded before we select a child
     if (node.isLeaf()) {
         Board &board = path.materialize(ply);
+        assert(board.sideToMove() == path.sideAt(ply));
         assert(node.getHash() == mctsNodeKey(board, options, searcher.scratch.rootDefenderPasses));
         bool noValidMove = expandNode<Root>(node, options, board, ply);
 
@@ -1363,14 +1368,14 @@ uint32_t searchNode(Node                    &node,
 
         Pos move = childEdge->getMove();
         assert(ply < MAX_MOVES);
+        assert(move != Pos::PASS);
         path.moves[ply] = move;
 
-        // Reaching a leaf node, expand it
+        // Reaching a leaf node, probe the node table with the incremental child key before
+        // materializing the board so transposition hits skip unnecessary move/undo replay.
         bool allocatedNode = false;
         if (!childNode) {
-            HashKey hash = mctsNodeKey(path.materialize(ply + 1),
-                                       options,
-                                       searcher.scratch.rootDefenderPasses);
+            const HashKey hash = mctsChildNodeKey(node.getHash(), path.sideAt(ply), move);
             std::tie(childNode, allocatedNode) = allocateOrFindNode(searcher, hash);
 
             // Remember this child node in the edge
@@ -1381,7 +1386,11 @@ uint32_t searchNode(Node                    &node,
         if (allocatedNode) {
             // Mark that we are now starting to visit this node
             node.beginVisit(1);
-            evaluateNode(*childNode, options, path.board, ply + 1);
+            Board &childBoard = path.materialize(ply + 1);
+            assert(childBoard.sideToMove() == path.sideAt(ply + 1));
+            assert(childNode->getHash()
+                   == mctsNodeKey(childBoard, options, searcher.scratch.rootDefenderPasses));
+            evaluateNode(*childNode, options, childBoard, ply + 1);
 
             // Increment child edge visit count
             childEdge->addVisits(1);
@@ -1981,7 +1990,7 @@ void MCTSSearcher::search(SearchThread &th)
     const bool        restricted = admitted.count < edges.numEdges;
 
     // Main search loop
-    BoardPath path {board, options.rule, board.ply(), {}};
+    BoardPath path {board, options.rule, board.ply(), board.sideToMove(), {}};
     while (!th.engine.isTerminating()) {
         if (reclaimEnabled) {
             if (safepoint.requested())

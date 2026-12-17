@@ -168,3 +168,35 @@ Both `PERF-05` and `PERF-06` are complete, 100% bit-identical (`17621937 / 8c1f7
 - **`mix9svq` MCTS 1T (250K Std):** `12.05G → 10.74G` cycles (**-10.84%**, `48182 → 42960 cyc/node`), **-48.74% branch-misses** (`79.6M → 40.8M`); `std::sort<PolicyComparator>` 12.25% → `radixSortByPolicy` 3.52% (~3.9× speedup even without MCTS PGO training).
 - **`mix9svq` MCTS 4T (600K Std):** `28.18G → 23.49G` cycles (**-16.64%**), **-50.84% branch-misses** (`188.9M → 92.8M`).
 - **Audit updates from implementation:** (1) `Board::pcodePair` BMI2 `_pext_u32` (exploiting `PCODE` direction symmetry) was a major win (-6.50% Classical AB cycles with `NO_INLINE` hoisted `generateClassicalMain`), whereas the all-dead `pattern2xs == 0` guard regressed (+1.24% cycles / +5.25% branch-misses) and was rejected; (2) Lazy Pick-2 (`MAIN_PICK2` AVX-512 `pickBestExcluding`) beat Pick-1 by -1.90% Classical AB / -1.28% `mix9svq` AB cycles and was kept; (3) `SearchStack::moveP4` is implicitly read across singular extension (`skipMove`) and null-move siblings (`(ss - 2)->moveP4`), requiring `skipMove` to keep `continue` and `!oppo4` early-break to clear `ss->moveP4 = {NONE, NONE}` for bit-identity.
+
+---
+
+## 9. Progress Addendum — 2026-12-17 (`PERF-07` completed)
+
+`PERF-07` is complete, 100% bit-identical (`17621937 / 8c1f72e5`, `4587838 / 4447fd06`, 6/6 MCTS 1T goldens across Standard/Renju × mass 0.99/1.0 and VCN VC2/VC3), and passing 352/352 live-assert tests (+7 new in `tests/board_move_mcts_path_tests.cpp`, non-BMI2 fallback 345/345). Full slice-by-slice A/B decisions and interleaved `perf stat` tables are recorded in [`docs/todo/PERF-07-board-move-unroll-and-mcts-path.md`](../todo/PERF-07-board-move-unroll-and-mcts-path.md).
+
+**Updated post-PERF-07 baselines (PGO+LTO `x64-clang-AVX512VNNI` vs `366dbeb`, baseline for `MEM-01`):**
+- **Classical AB `BENCH` (17.62M):** `39.825G → 37.197G` cycles (**-6.60%**, pairs `-6.88..-3.91%`, `2260 → 2111 cyc/node`), **-12.36% insns** (`110.734G → 97.047G`).
+- **`mix9svq` AB `BENCH` (4.59M):** `45.132G → 44.147G` cycles (**-2.18%**, pairs `-3.11..-1.88%`), **-5.58% insns** (`90.381G → 85.334G`).
+- **`mix9svq` MCTS 1T (250K Std / 250K Renju / 100K VC3):** **-4.08%** (`8.952G → 8.587G`, **-11.22% bm**) / **-3.90%** (`10.875G → 10.451G`) / **-4.16%** (`3.885G → 3.724G`, **-12.10% bm**); **-6.1%..-6.3% insns**.
+- **`mix9svq` MCTS 4T (600K Std):** `21.429G → 20.245G` cycles (**-5.52%**), **-6.48% insns**, **-11.11% bm**.
+- **Audit updates from implementation:** (1) Unchanged-color `PCODE` skip branch in `!ComputeClassicalValue` regressed MCTS by +2.92..+3.98% cycles / +26..27% branch-misses and was rejected; (2) Loading the 4-byte `pattern2xs[posi]` row **before** writing `p2x[dir]` (eliminating the store-to-load forwarding stall that likely caused `V3_PTR PERF-09` to reject PEXT) and indexing `PCODE`/`PCODERenjuBlack` via two BMI2 `_pext_u32` calls + compile-time nibble-XOR (`ComputeClassicalValue`) or byte-splice (`!ComputeClassicalValue`) delivered an extra -4.83% Classical AB / -1.83% `mix9svq` AB / -1.56..-2.14% MCTS 1T win; (3) `dir`-outer with exact `bestLastP4I` tie-breaking was bit-identical but regressed +2.73% Classical AB cycles vs `i`-outer `#pragma unroll 4` and was rejected; (4) `mctsChildNodeKey` requires `Hash::zobristSide[BLACK] ^ Hash::zobristSide[WHITE]` in addition to `Hash::zobrist[side][move]`.
+
+---
+
+## 10. Progress Addendum — 2026-12-17 (`MEM-01` completed)
+
+`MEM-01` is complete, 100% bit-identical (`17621937 / 8c1f72e5`, `4587838 / 4447fd06`), passing **360/360** live-assert and ASan/LSan tests (+8 new in `tests/mem_alignment_tests.cpp`), and verified for clean static init/teardown exit under both Clang ThinLTO+PGO and GCC LTO (`3/3` built-in + `3/3` `mix9svq` on Clang PGO+LTO; `3/3` built-in + `1/1` `mix9svq` on GCC LTO). Full details and interleaved `perf stat` fallback measurements (`nr_hugepages = 0`: zero regression, instruction counts identical, `mix9svq` AB `44.466G → 44.166G` cycles; explicit `nr_hugepages > 0` pool requires root on host) are recorded in [`docs/todo/MEM-01-linux-hugetlb-and-alignment.md`](../todo/MEM-01-linux-hugetlb-and-alignment.md). Next roadmap item: `EVAL-02`.
+
+---
+
+## 11. Progress Addendum — 2026-12-17 (`EVAL-02` completed)
+
+`EVAL-02` is complete, 100% bit-identical (`17621937 / 8c1f72e5`, `4587838 / 4447fd06`, 8/8 MCTS 1T goldens across Freestyle/Standard/Renju × mass 0.99/1.0 and VCN VC2/VC3), passing **365/365** live-assert and ASan/LSan tests (+5 new in `tests/mix9svq_vq_tests.cpp`) and **358/358** AVX2 non-AVX512 fallback tests, with zero diff on `eval/mix10nnue.*` or on-disk weight format. Full slice-by-slice A/B decisions and interleaved PGO+LTO `perf stat` tables are recorded in [`docs/todo/EVAL-02-mix9svq-vq-codebook-locality.md`](../todo/EVAL-02-mix9svq-vq-codebook-locality.md).
+
+**Updated post-EVAL-02 baselines (clean PGO+LTO `x64-clang-AVX512VNNI` vs post-MEM-01, baseline for `EVAL-05`):**
+- **`mix9svq` AB `BENCH` (4.59M):** `42.470G → 41.190G` cycles (**-3.01%**, pairs `-3.21..-2.88%`, `9257 → 8978 cyc/node`, **+4.35% NPS** `425.3K → 443.8K`), **-2.51% insns** (`85.334G → 83.192G`), **-1.43% L1m**, **-43.06% LLCm** (`1.96M → 1.12M`), **-22.98% dTLBm** (`53.3K → 41.0K`). `Accumulator::move<VQMapping>` cycles `-10.3%` (`10.58G → 9.49G`) and L2 misses `-29.7%` (`38.1M → 26.8M`).
+- **`mix9svq` MCTS 1T (250K Std / Free / Renju):** **-2.87%** (`8.294G → 8.056G`) / **-3.30%** (`8.293G → 8.020G`) / **-3.82%** (`9.982G → 9.601G`, **-10.28% LLCm**); **-2.87%..-3.04% insns**.
+- **`mix9svq` MCTS 4T (600K Std):** `17.770G → 17.385G` cycles (**-2.16%**), **-2.26% insns**.
+- **Load-time overhead:** **+1 ms** single weight (`10 → 11 ms`), **+2 ms** Renju dual (`19 → 21 ms`), zero 8 MiB RSS spike.
+- **Audit updates from implementation:** (1) Benchmark-gated Slice 3 (10-bit bit-plane split-packed `PackedBlock4`, 10.0 MiB, 3-insn AVX-512 `k`-mask unpack) regressed **+4.27%..+4.89% cycles** (+7.3%..+8.3% insns) on all 4 workloads because Slice 1+2 already dropped `LLC-load-misses` to `1.12M` (~0.3% of cycles), and was closed as unneeded; (2) Decoupled `w.mapping.indices` prefetch in `updateLines` (`s2c`) cut LLCm by -47% but added +2.04..+2.48% insns and regressed +1.24..+2.02% cycles; (3) Full 397K-shape mixture prior (`s1b`) hurt +0.22..+2.72% cycles and +14–28 ms load time vs the compact 0/1/2-stone + center 3-stone hot-only reorder (`s1`); (4) Keeping `feature_dwconv_weight[0..8]` in `zmm0..zmm8` + `RESTRICT` local pointers eliminated 369 reloads/move for -2.00% AB / -1.64..-2.22% MCTS 1T cycles. Next roadmap item: `EVAL-05`.

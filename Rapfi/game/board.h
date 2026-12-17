@@ -118,11 +118,12 @@ public:
     /// How much state move()/undo() should maintain. Cheaper modes skip work the caller does not
     /// need, and must be paired (the same MT in the matching undo()).
     enum class MoveType {
-        NORMAL,        ///< Update cell, pattern, score, classical eval, and external evaluator.
-        NO_EVALUATOR,  ///< As NORMAL but skip the external evaluator. Reserved for a future
-                       ///< search mode that relies on the classical eval only (no caller yet).
-        NO_EVAL,       ///< Update cell, pattern and score only (no eval at all).
-        NO_EVAL_MULTI  ///< As NO_EVAL, but do not flip the side to move.
+        NORMAL,          ///< Update cell, pattern, score, classical eval, and external evaluator.
+        NO_EVALUATOR,    ///< As NORMAL but skip the external evaluator. Reserved for a future
+                         ///< search mode that relies on the classical eval only (no caller yet).
+        EVALUATOR_ONLY,  ///< Update cell, pattern, score, and external evaluator (skip classical eval).
+        NO_EVAL,         ///< Update cell, pattern and score only (no eval at all).
+        NO_EVAL_MULTI    ///< As NO_EVAL, but do not flip the side to move.
     };
 
     /// Allocate a board of the given size using the configured default
@@ -171,8 +172,10 @@ public:
     /// A dynamic dispatch version of newGame().
     void newGame(Rule rule);
     /// A dynamic dispatch version of move().
+    template <MoveType MT = MoveType::NORMAL>
     void move(Rule rule, Pos pos);
     /// A dynamic dispatch version of undo().
+    template <MoveType MT = MoveType::NORMAL>
     void undo(Rule rule);
 
     // ------------------------------------------------------------------------
@@ -584,22 +587,24 @@ inline void Board::newGame(Rule rule)
     }
 }
 
+template <Board::MoveType MT>
 inline void Board::move(Rule rule, Pos pos)
 {
     switch (rule) {
-    case FREESTYLE: return move<FREESTYLE>(pos);
-    case STANDARD: return move<STANDARD>(pos);
-    case RENJU: return move<RENJU>(pos);
+    case FREESTYLE: return move<FREESTYLE, MT>(pos);
+    case STANDARD: return move<STANDARD, MT>(pos);
+    case RENJU: return move<RENJU, MT>(pos);
     default: assert(false && "invalid rule");
     }
 }
 
+template <Board::MoveType MT>
 inline void Board::undo(Rule rule)
 {
     switch (rule) {
-    case FREESTYLE: return undo<FREESTYLE>();
-    case STANDARD: return undo<STANDARD>();
-    case RENJU: return undo<RENJU>();
+    case FREESTYLE: return undo<FREESTYLE, MT>();
+    case STANDARD: return undo<STANDARD, MT>();
+    case RENJU: return undo<RENJU, MT>();
     default: assert(false && "invalid rule");
     }
 }

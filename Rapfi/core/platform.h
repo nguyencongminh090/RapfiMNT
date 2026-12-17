@@ -167,6 +167,21 @@ inline uint64_t mulhi64(uint64_t a, uint64_t b)
 #endif
 
 // -------------------------------------------------
+// Cache line size
+//
+// Declared ahead of the prefetch helpers below so every module (prefetch, TT buckets,
+// SearchThread) shares one compile-time constant instead of scattered literals.
+
+namespace MemAlloc {
+
+/// Compile-time cache-line size (bytes) for x86-64 / AArch64 / Wasm targets. On wider-line
+/// CPUs (e.g. Apple Silicon 128 B) this acts as a lower bound on isolation since `alignas`
+/// requires a compile-time constant.
+inline constexpr size_t CacheLineSize = 64;
+
+}  // namespace MemAlloc
+
+// -------------------------------------------------
 // Memory prefetch
 
 /// Bring `addr` into L1/L2 ahead of an upcoming load. Non-blocking; the CPU does not stall
@@ -189,8 +204,7 @@ namespace detail {
 template <size_t... I>
 inline void multiPrefetchImpl(const char *addr, std::index_sequence<I...>)
 {
-    constexpr size_t CacheLineSize = 64;
-    (prefetch(addr + I * CacheLineSize), ...);
+    (prefetch(addr + I * MemAlloc::CacheLineSize), ...);
 }
 
 }  // namespace detail
@@ -201,7 +215,7 @@ inline void multiPrefetchImpl(const char *addr, std::index_sequence<I...>)
 template <int NumBytes>
 inline void multiPrefetch(const void *addr)
 {
-    constexpr int CacheLineSize = 64;
+    constexpr int CacheLineSize = static_cast<int>(MemAlloc::CacheLineSize);
     constexpr int NumCacheLines = (NumBytes + CacheLineSize - 1) / CacheLineSize;
     detail::multiPrefetchImpl(reinterpret_cast<const char *>(addr),
                               std::make_index_sequence<NumCacheLines> {});
@@ -249,8 +263,9 @@ T *alignedArrayAlloc(size_t arraySize)
 }
 
 /// Allocate `size` bytes backed by large pages where the OS permits it (Windows large pages,
-/// Linux transparent huge pages via madvise), falling back to a 4KiB / page-aligned
-/// allocation otherwise. Always 4KiB-aligned at minimum. Free with `alignedLargePageFree`.
+/// Linux explicit huge pages via `MAP_HUGETLB` with transparent huge page `madvise` fallback),
+/// falling back to a 4KiB / page-aligned allocation otherwise. Always 4KiB-aligned at minimum
+/// (2MiB-aligned on Linux). Free with `alignedLargePageFree`.
 void *alignedLargePageAlloc(size_t size);
 
 /// Free memory returned by `alignedLargePageAlloc`.

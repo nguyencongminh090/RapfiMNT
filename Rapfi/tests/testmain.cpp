@@ -46,6 +46,9 @@ void runMctsNodeTableTests();
 void runMctsReclaimTests();
 void runGomocupTests();
 void runABHotpathTests();
+void runBoardMoveMctsPathTests();
+void runMemAlignmentTests();
+void runMix9svqVqTests();
 
 int testsRun    = 0;
 int testsPassed = 0;
@@ -84,6 +87,9 @@ int main(int argc, char *argv[])
     runMctsReclaimTests();
     runGomocupTests();
     runABHotpathTests();
+    runBoardMoveMctsPathTests();
+    runMemAlignmentTests();
+    runMix9svqVqTests();
 
     std::printf("\n%d/%d tests passed\n", testsPassed, testsRun);
     return testsPassed == testsRun ? 0 : 1;

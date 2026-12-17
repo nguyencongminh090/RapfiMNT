@@ -6,8 +6,16 @@ to a detail file under `docs/instruction/`. Read the matching entry here before 
 
 ## Active
 
+- [EVAL-05 — `mix9svq` policy head: register-resident 4-cell batched `evaluatePolicy`, NNZ `policy_l2` & `mapConv`, and AVX-512 `applySoftmax`](docs/instruction/EVAL-05-mix9svq-policy-batch-nnz-softmax.md)
+- [EVAL-04 — `mix9svq` value head: AVX-512 fused `starBlock`, multi-slot `group` & `quad` cache, and channel-sorted NNZ skipping](docs/instruction/EVAL-04-mix9svq-starblock-avx512-and-caching.md)
+- [EVAL-03 — `mix9svq` in-place L1/L2-resident accumulator with 1-ply leaf overlay (replacing CoW `prepareMoveMaps`)](docs/instruction/EVAL-03-mix9svq-inplace-accumulator-overlay.md)
+- [SEARCH-18 — Candidate search & shallow `mix9svq` policy/eval pruning experiments](docs/instruction/SEARCH-18-shallow-candidate-pruning-experiment.md)
+
 ## Done
 
+- [EVAL-02 — `mix9svq` VQMapping hot-row codebook reordering, prefetch tuning & 10-bit compact evaluation](docs/instruction/EVAL-02-mix9svq-vq-codebook-locality.md) — done 2026-12-17 (see todo results; shared `getBorderEncoding`, hot-only in-place cycle `reorderVQCodebook` +1–2 ms load time, AVX-512 `convWeights[0..8]` ZMM hoist + `RESTRICT`, early center/`changeTable[0..2]` + `PrefetchLead = 3` kept; Slice 3 10-bit split-packed rejected at +4.27..+4.89% cycles; 365/365 live-assert & ASan tests, 8/8 MCTS goldens & `BENCH` bit-identical; `mix9svq` AB -3.01% cyc / -43.1% LLCm / +4.35% NPS, MCTS 1T -2.87..-3.82%, MCTS 4T -2.16%)
+- [MEM-01 — Linux explicit huge pages (`MAP_HUGETLB` for TT & 18 MiB `VQMapping`) and cache-line alignment hygiene](docs/instruction/MEM-01-linux-hugetlb-and-alignment.md) — done 2026-12-17 (see todo results; `>= 1 MiB` `MAP_HUGETLB` + immortal Meyer's singleton registry + `hugetlbLiveCount` fast-path + THP fallback, unified `MemAlloc::CacheLineSize`, `alignas` + asserts on `TTBucket` & `SearchThread`; 360/360 live-assert & ASan tests, Clang PGO+LTO & GCC LTO clean exit, `BENCH` bit-identical)
+- [PERF-07 — `Board::move` 4-direction unroll, MCTS `EVALUATOR_ONLY` & unchanged-color `PCODE` skip, and zero-materialize MCTS hash probe](docs/instruction/PERF-07-board-move-unroll-and-mcts-path.md) — done 2026-12-17 (see todo results; `i`-outer `#pragma unroll 4` + `EVALUATOR_ONLY` + branchless pre-store BMI2 `2× _pext_u32` + `mctsChildNodeKey` with side-flip XOR kept; `dir`-outer and unchanged-color `PCODE` skip branch rejected)
 - [PERF-06 — Move ordering & sorting: MCTS float radix sort, 2-pass `radixSortByScore`, `mix9svq` lazy Pick-1/Pick-2 & `generateClassicalMain`](docs/instruction/PERF-06-radix-policy-sort-and-lazy-pick.md) — done 2026-12-17 (see todo results; Pick-2 and `NO_INLINE`+BMI2 `pcodePair` kept, all-dead branch rejected)
 - [PERF-05 — AB hot-path micro-bottlenecks: LMP `idivl` & early `break`, single-writer `numNodes`, QVCF 0/1-move skip](docs/instruction/PERF-05-ab-hotpath-lmp-atomic-qvcf.md) — done 2026-12-17 (see todo results; `!oppo4` `ss->moveP4` clear + `skipMove` `continue` kept for exact bit-identity)
 - [VCN-04 — VCN reports a near-certain attacker win while the defender still has a defence](docs/instruction/VCN-04-false-positive-win.md) — done 2026-11-11 (option G; see todo results; stage 2 solver present, default budget 0; item 7 accepted by the user as measured)

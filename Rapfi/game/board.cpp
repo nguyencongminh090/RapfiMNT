@@ -263,6 +263,9 @@ template void Board::newGame<RENJU>();
 template <Rule R, Board::MoveType MT>
 void Board::move(Pos pos)
 {
+    constexpr bool ComputeClassicalValue = (MT == MoveType::NORMAL || MT == MoveType::NO_EVALUATOR);
+    constexpr bool NotifyEvaluator = (MT == MoveType::NORMAL || MT == MoveType::EVALUATOR_ONLY);
+
     // A pass copies the previous ply unchanged apart from the side to move and pass counter.
     if (UNLIKELY(pos == Pos::PASS)) {
         assert(passMoveCount() < cellCount());
@@ -276,8 +279,10 @@ void Board::move(Pos pos)
         currentSide = ~currentSide;
 
         // after move evaluator update
-        if (MT == MoveType::NORMAL && evaluator_)
-            evaluator_->afterPass(*this);
+        if constexpr (NotifyEvaluator) {
+            if (evaluator_)
+                evaluator_->afterPass(*this);
+        }
         return;
     }
 
@@ -285,8 +290,10 @@ void Board::move(Pos pos)
     assert(isEmpty(pos));
 
     // before move evaluator update
-    if (MT == MoveType::NORMAL && evaluator_)
-        evaluator_->beforeMove(*this, pos);
+    if constexpr (NotifyEvaluator) {
+        if (evaluator_)
+            evaluator_->beforeMove(*this, pos);
+    }
 
     MoveRestore &restore = moveRestores[moveCount];
     StateInfo   &st      = stateInfos[++moveCount];
@@ -321,6 +328,11 @@ void Board::move(Pos pos)
     };
 
     for (int i = -L; i <= L; i += 1 + (i == -1)) {
+#if defined(__clang__)
+    #pragma clang loop unroll_count(4)
+#elif defined(__GNUC__)
+    #pragma GCC unroll 4
+#endif
         for (int dir = 0; dir < 4; dir++) {
             Pos posi = pos + DIRECTION[dir] * i;
             // Current cell's 2-bit occupancy code sits at bit offset 2L of the pre-rotated
@@ -350,6 +362,51 @@ void Board::move(Pos pos)
             static_assert(FULL_BOARD_CELL_COUNT * 4 <= 1u << 16);
             restore.cells[restoreIdx++] = {uint16_t(int(posi) * 4 + dir), oldP2x, p4Pair};
 
+            Pattern4 p4Black, p4White;
+#ifdef USE_BMI2
+            // Load the 4-byte pattern2xs row BEFORE writing p2x[dir] to avoid a store-to-load
+            // forwarding stall. PCODE and PCODERenjuBlack are order-independent across the four
+            // directions, so two PEXTs extract both colors' 16-bit flat indices directly.
+            uint32_t oldRow;
+            std::memcpy(&oldRow, p2x, sizeof(oldRow));
+            p2x[dir] = newP2x;
+
+            const auto *flatBlack = reinterpret_cast<const PatternConfig::PCodeP4 *>(
+                PatternConfig::pcodeTable<R, BLACK>());
+            const auto *flatWhite = reinterpret_cast<const PatternConfig::PCodeP4 *>(
+                PatternConfig::pcodeTable<R, WHITE>());
+
+            if constexpr (ComputeClassicalValue) {
+                const uint32_t oldBlackIdx = _pext_u32(oldRow, 0x0F0F0F0Fu);
+                const uint32_t oldWhiteIdx = _pext_u32(oldRow, 0xF0F0F0F0u);
+                const uint32_t newBlackIdx =
+                    oldBlackIdx ^ (uint32_t(oldP2x.patBlack ^ newP2x.patBlack) << (4 * dir));
+                const uint32_t newWhiteIdx =
+                    oldWhiteIdx ^ (uint32_t(oldP2x.patWhite ^ newP2x.patWhite) << (4 * dir));
+
+                const PatternConfig::PCodeP4 cpBlack = flatBlack[newBlackIdx];
+                const PatternConfig::PCodeP4 cpWhite = flatWhite[newWhiteIdx];
+
+                // Cell values are not cached: rebuild the pre-move value from the old
+                // pcodes so the incremental sum stays bit-identical.
+                deltaValueBlack +=
+                    Evaluation::getValueBlack(R, cpBlack.pcode(), cpWhite.pcode())
+                    - Evaluation::getValueBlack(R,
+                                                flatBlack[oldBlackIdx].pcode(),
+                                                flatWhite[oldWhiteIdx].pcode());
+
+                p4Black = cpBlack.pattern4();
+                p4White = cpWhite.pattern4();
+            }
+            else {
+                uint8_t newByte;
+                std::memcpy(&newByte, &newP2x, sizeof(newByte));
+                const uint32_t newRow =
+                    (oldRow & ~(0xFFu << (8 * dir))) | (uint32_t(newByte) << (8 * dir));
+                p4Black = flatBlack[_pext_u32(newRow, 0x0F0F0F0Fu)].pattern4();
+                p4White = flatWhite[_pext_u32(newRow, 0xF0F0F0F0u)].pattern4();
+            }
+#else
             p2x[dir] = newP2x;
 
             // PCODE rows are order-independent, so index them with the changed direction
@@ -368,7 +425,7 @@ void Board::move(Pos pos)
             PatternConfig::PCodeP4 cpBlack = rowBlack[newP2x.patBlack];
             PatternConfig::PCodeP4 cpWhite = rowWhite[newP2x.patWhite];
 
-            if constexpr (MT == MoveType::NORMAL || MT == MoveType::NO_EVALUATOR) {
+            if constexpr (ComputeClassicalValue) {
                 // Cell values are not cached: rebuild the pre-move value from the old
                 // pcodes (same-row loads) so the incremental sum stays bit-identical.
                 deltaValueBlack += Evaluation::getValueBlack(R, cpBlack.pcode(), cpWhite.pcode())
@@ -377,8 +434,9 @@ void Board::move(Pos pos)
                                                                rowWhite[oldP2x.patWhite].pcode());
             }
 
-            Pattern4 p4Black = cpBlack.pattern4();
-            Pattern4 p4White = cpWhite.pattern4();
+            p4Black = cpBlack.pattern4();
+            p4White = cpWhite.pattern4();
+#endif
             const uint8_t newPair = packP4Pair(p4Black, p4White);
             histogram             = simde_mm256_add_epi8(
                 histogram,
@@ -400,7 +458,7 @@ void Board::move(Pos pos)
     // The placed cell is no longer empty: drop its own (now stale) value and p4 contributions
     // that were folded in above. Its pattern2x entries are frozen at their valid empty-cell
     // state (the walk skips i == 0), so the stale value is rebuilt from its pcodes.
-    if constexpr (MT == MoveType::NORMAL || MT == MoveType::NO_EVALUATOR) {
+    if constexpr (ComputeClassicalValue) {
         const auto [pcodeBlack, pcodeWhite] = pcodePair(pos);
         st.valueBlack += deltaValueBlack - Evaluation::getValueBlack(R, pcodeBlack, pcodeWhite);
     }
@@ -433,20 +491,27 @@ void Board::move(Pos pos)
     }
 
     // after move evaluator update
-    if (MT == MoveType::NORMAL && evaluator_)
-        evaluator_->afterMove(*this, pos);
+    if constexpr (NotifyEvaluator) {
+        if (evaluator_)
+            evaluator_->afterMove(*this, pos);
+    }
 }
 
 template void Board::move<FREESTYLE, Board::MoveType::NORMAL>(Pos pos);
+template void Board::move<FREESTYLE, Board::MoveType::EVALUATOR_ONLY>(Pos pos);
 template void Board::move<FREESTYLE, Board::MoveType::NO_EVAL>(Pos pos);
 template void Board::move<STANDARD, Board::MoveType::NORMAL>(Pos pos);
+template void Board::move<STANDARD, Board::MoveType::EVALUATOR_ONLY>(Pos pos);
 template void Board::move<STANDARD, Board::MoveType::NO_EVAL>(Pos pos);
 template void Board::move<RENJU, Board::MoveType::NORMAL>(Pos pos);
+template void Board::move<RENJU, Board::MoveType::EVALUATOR_ONLY>(Pos pos);
 template void Board::move<RENJU, Board::MoveType::NO_EVAL>(Pos pos);
 
 template <Rule R, Board::MoveType MT>
 void Board::undo()
 {
+    constexpr bool NotifyEvaluator = (MT == MoveType::NORMAL || MT == MoveType::EVALUATOR_ONLY);
+
     assert(moveCount > 0);
     Pos lastPos = getLastMove();
 
@@ -468,14 +533,18 @@ void Board::undo()
         moveCount--;
 
         // after undo evaluator update
-        if (MT == MoveType::NORMAL && evaluator_)
-            evaluator_->afterUndoPass(*this);
+        if constexpr (NotifyEvaluator) {
+            if (evaluator_)
+                evaluator_->afterUndoPass(*this);
+        }
         return;
     }
 
     // before undo evaluator update
-    if (MT == MoveType::NORMAL && evaluator_)
-        evaluator_->beforeUndo(*this, lastPos);
+    if constexpr (NotifyEvaluator) {
+        if (evaluator_)
+            evaluator_->beforeUndo(*this, lastPos);
+    }
 
     if (MT != MoveType::NO_EVAL_MULTI)
         currentSide = ~currentSide;
@@ -501,15 +570,20 @@ void Board::undo()
     assert(journalTop == stateInfos[moveCount + 1].journalStart);
 
     // after undo evaluator update
-    if (MT == MoveType::NORMAL && evaluator_)
-        evaluator_->afterUndo(*this, lastPos);
+    if constexpr (NotifyEvaluator) {
+        if (evaluator_)
+            evaluator_->afterUndo(*this, lastPos);
+    }
 }
 
 template void Board::undo<FREESTYLE, Board::MoveType::NORMAL>();
+template void Board::undo<FREESTYLE, Board::MoveType::EVALUATOR_ONLY>();
 template void Board::undo<FREESTYLE, Board::MoveType::NO_EVAL>();
 template void Board::undo<STANDARD, Board::MoveType::NORMAL>();
+template void Board::undo<STANDARD, Board::MoveType::EVALUATOR_ONLY>();
 template void Board::undo<STANDARD, Board::MoveType::NO_EVAL>();
 template void Board::undo<RENJU, Board::MoveType::NORMAL>();
+template void Board::undo<RENJU, Board::MoveType::EVALUATOR_ONLY>();
 template void Board::undo<RENJU, Board::MoveType::NO_EVAL>();
 
 bool Board::checkForbiddenPoint(Pos pos) const

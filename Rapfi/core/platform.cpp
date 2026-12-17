@@ -62,7 +62,11 @@ typedef BOOL(WINAPI *fun6_t)(HANDLE, PGROUP_AFFINITY, USHORT);
 #endif
 
 #if defined(__linux__)
-    #include <sys/mman.h>  // madvise, MADV_HUGEPAGE
+    #include <atomic>
+    #include <limits>
+    #include <mutex>
+    #include <sys/mman.h>  // mmap, munmap, madvise, MAP_HUGETLB, MADV_HUGEPAGE
+    #include <unordered_map>
 #endif
 
 #if defined(__APPLE__) || defined(__ANDROID__) || defined(__OpenBSD__) \
@@ -412,6 +416,110 @@ static void *alignedLargePageAllocWindows(size_t size)
 #endif
 }
 
+#if defined(__linux__)
+static constexpr size_t LinuxHugePageSize      = 2 * 1024 * 1024;  // 2 MiB huge page
+static constexpr size_t LinuxHugePageThreshold = 1 * 1024 * 1024;  // Avoid burning 2 MiB on < 1 MiB
+#endif
+
+#if defined(__linux__) && defined(MAP_HUGETLB)
+
+struct HugetlbRegistry
+{
+    std::mutex                         mutex;
+    std::unordered_map<void *, size_t> allocations;
+};
+
+/// Count of currently live `MAP_HUGETLB` mappings. Constant-initialized in `.bss` with a trivial
+/// destructor so fallback frees pay zero mutex overhead and never construct the registry when no
+/// hugetlb pool is reserved.
+static std::atomic<size_t> hugetlbLiveCount {0};
+
+/// Immortal Meyer's singleton mapping each `MAP_HUGETLB` pointer to its rounded `mmap` length
+/// required by `munmap`. Intentionally never destroyed so global owners (`Search::TT`,
+/// `Evaluation::WeightRegistry`) cannot hit static-init or static-teardown ordering crashes under
+/// LTO (MEM-07). Reachable from a static pointer root, so LeakSanitizer reports zero leaks.
+static HugetlbRegistry &hugetlbRegistry()
+{
+    static HugetlbRegistry *instance = new HugetlbRegistry();
+    return *instance;
+}
+
+/// Try to allocate `allocSize` bytes (must be a non-zero multiple of `LinuxHugePageSize`) from
+/// Linux's pre-reserved hugetlb pool (`vm.nr_hugepages`). Returns nullptr when the pool is empty
+/// or cannot satisfy the request.
+static void *alignedLargePageAllocLinuxHugeTLB(size_t allocSize)
+{
+    assert(allocSize > 0 && allocSize % LinuxHugePageSize == 0);
+
+    void *mem = mmap(nullptr,
+                     allocSize,
+                     PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
+                     -1,
+                     0);
+    if (mem == MAP_FAILED)
+        return nullptr;
+
+    try {
+        HugetlbRegistry            &reg = hugetlbRegistry();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        auto [it, inserted] = reg.allocations.emplace(mem, allocSize);
+        assert(inserted);
+        if (inserted)
+            hugetlbLiveCount.fetch_add(1, std::memory_order_release);
+    }
+    catch (...) {
+        munmap(mem, allocSize);
+        return nullptr;
+    }
+
+    // Announce success once per process, mirroring the Windows path. Written directly via stdio
+    // (not iohelper/Config) to keep this low-level allocator free of protocol and cross-TU
+    // static-init dependencies during global Search::TT construction before main().
+    static bool announced = []() {
+        std::printf("MESSAGE Large page memory allocation enabled.\n");
+        std::fflush(stdout);
+        return true;
+    }();
+    (void)announced;
+
+    return mem;
+}
+
+/// Release a mapping produced by `alignedLargePageAllocLinuxHugeTLB`.
+/// @return True if `ptr` was tracked and unmapped, false if it belongs to the fallback path.
+static bool alignedLargePageFreeLinuxHugeTLB(void *ptr)
+{
+    if (hugetlbLiveCount.load(std::memory_order_acquire) == 0)
+        return false;
+
+    size_t allocSize = 0;
+    {
+        HugetlbRegistry            &reg = hugetlbRegistry();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+
+        auto it = reg.allocations.find(ptr);
+        if (it == reg.allocations.end())
+            return false;
+
+        allocSize = it->second;
+        // Erase before munmap so another thread cannot reuse the same VA before removal.
+        reg.allocations.erase(it);
+        hugetlbLiveCount.fetch_sub(1, std::memory_order_release);
+    }
+
+    if (munmap(ptr, allocSize) != 0) {
+        // Written directly to stdout (where protocol ERROR lines go) to avoid protocol-layer deps.
+        std::printf("ERROR Failed to unmap large page memory.\n");
+        std::fflush(stdout);
+        std::exit(EXIT_FAILURE);
+    }
+
+    return true;
+}
+
+#endif  // defined(__linux__) && defined(MAP_HUGETLB)
+
 void *alignedLargePageAlloc(size_t size)
 {
 #ifdef _WIN32
@@ -431,12 +539,35 @@ void *alignedLargePageAlloc(size_t size)
     }
 
     return mem;
-#else
-    #if defined(__linux__)
-    constexpr size_t alignment = 2 * 1024 * 1024;  // assume 2MB huge pages
-    #else
-    constexpr size_t alignment = 4096;  // assume small (4KiB) pages
+#elif defined(__linux__)
+    if (size == 0)
+        return nullptr;
+
+    constexpr size_t alignment = LinuxHugePageSize;
+    if (size > std::numeric_limits<size_t>::max() - (alignment - 1))
+        return nullptr;
+
+    const size_t allocSize = (size + alignment - 1) & ~(alignment - 1);
+
+    #if defined(MAP_HUGETLB)
+    // Prefer the pre-reserved hugetlb pool for >= 1 MiB requests (TT, 18 MiB VQMapping, etc.):
+    // hard reservation immune to buddy-allocator fragmentation. Skip MAP_HUGETLB for tiny
+    // requests (< 1 MiB) so small structs or degraded tables do not burn a 2 MiB huge page.
+    if (size >= LinuxHugePageThreshold) {
+        if (void *hugeMem = alignedLargePageAllocLinuxHugeTLB(allocSize))
+            return hugeMem;
+    }
     #endif
+
+    void *mem = alignedAlloc(alignment, allocSize);
+    #if defined(MADV_HUGEPAGE)
+    if (mem)
+        madvise(mem, allocSize, MADV_HUGEPAGE);
+    #endif
+
+    return mem;
+#else
+    constexpr size_t alignment = 4096;  // assume small (4KiB) pages
 
     size      = ((size + alignment - 1) / alignment) * alignment;
     void *mem = alignedAlloc(alignment, size);
@@ -461,6 +592,11 @@ void alignedLargePageFree(void *ptr)
         std::exit(EXIT_FAILURE);
     }
 #else
+    #if defined(__linux__) && defined(MAP_HUGETLB)
+    if (ptr && alignedLargePageFreeLinuxHugeTLB(ptr))
+        return;
+    #endif
+
     alignedFree(ptr);
 #endif
 }

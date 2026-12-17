@@ -46,7 +46,11 @@ namespace Search {
 /// evaluator instance, a database client, the per-thread algorithm data and
 /// the root move list, plus the task-dispatch machinery. The main search
 /// thread is the one with id == 0 ("main" is a role, not a type).
-class SearchThread
+///
+/// Cache-line aligned so separate `std::make_unique<SearchThread>` allocations
+/// (using C++17 over-aligned `operator new`) never false-share `numNodes` or
+/// adjacent hot fields across threads regardless of future member layout changes.
+class alignas(MemAlloc::CacheLineSize) SearchThread
 {
 private:
     friend class SearchEngine;
@@ -132,6 +136,11 @@ public:
     /// Maximum depth reached by this thread
     int selDepth;
 };
+
+static_assert(alignof(SearchThread) >= MemAlloc::CacheLineSize,
+              "SearchThread must be cache-line aligned so per-thread counters cannot false-share");
+static_assert(sizeof(SearchThread) % MemAlloc::CacheLineSize == 0,
+              "SearchThread must occupy a whole number of cache lines");
 
 template <typename SearchDataType>
 inline SearchDataType *SearchThread::searchDataAs() const
