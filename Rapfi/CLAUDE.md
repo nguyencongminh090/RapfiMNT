@@ -23,7 +23,7 @@ Code, identifiers, commit messages and docs stay in English; only the conversati
   the exact sources and compiler, so re-run after any source change. Never hand-build a release in
   `build/` with the default compiler. Plain `ninja` in that directory is only for quick compile checks.
 - Unit tests: configure with `-DBUILD_TESTS=ON`; target `rapfi_tests` (sources in `tests/`:
-  `generateRootMoves`, `analyzeMoves`, `simd_linear`, `vcn`, `movesort`, `razor`, `bestthread`), run via `ctest` or `./rapfi_tests`.
+  `generateRootMoves`, `analyzeMoves`, `simd_linear`, `vcn`, `movesort`, `razor`, `bestthread`, `ab_hotpath`, plus MCTS/protocol suites), run via `ctest` or `./rapfi_tests`.
   `-UNDEBUG` is forced on this target so asserts are live; never do that to the `rapfi` target.
   A new test file must be added to `TEST_DRIVER_SOURCES` in `CMakeLists.txt`.
 - `FORCE_ASSERTION=ON` keeps asserts in the engine for debug runs; not for benchmarking.

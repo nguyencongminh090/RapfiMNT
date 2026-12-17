@@ -31,17 +31,26 @@
 #include "../core/pos.h"
 #include "../core/random.h"
 #include "../core/types.h"
+#include "../eval/classicalpolicy.h"
+#include "../eval/evaluator.h"
+#include "../eval/scoretables.h"
 #include "../game/board.h"
 #include "../game/movegen.h"
+#include "../search/history.h"
 #include "../search/movepick.h"
 #include "../search/movesort.h"
+#include "../search/searchengine.h"
+#include "../search/searchthread.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <unordered_set>
 #include <vector>
@@ -709,6 +718,685 @@ void movePickerMain_listSizesAcrossSortBranches_sequenceUnchangedVsBaseline()
     }
 }
 
+// ---------------------------------------------------------------------------
+// PERF-06: radixSortByPolicy, 2-pass radixSortByScore, evaluator lazy MAIN_REMAINDER,
+//          generateClassicalMain loop hoisting
+// ---------------------------------------------------------------------------
+
+std::vector<ScoredMove> stdSortedPolicy(std::vector<ScoredMove> list)
+{
+    std::sort(list.begin(), list.end(), ScoredMove::PolicyComparator {});
+    return list;
+}
+
+void radixSortByPolicy_randomPositiveSoftmaxPolicies_matchesStdSortByteIdentical()
+{
+    const size_t sizes[] = {0, 1, 2, 3, 121, 122, 200, 323, MAX_MOVES};
+    for (bool ascendingPos : {true, false}) {
+        for (size_t n : sizes) {
+            for (uint64_t seed = 1; seed <= 6; seed++) {
+                // Arrange: softmax-like positive floats including tight top-16-bit collisions and ties.
+                PRNG             prng(seed * 9973 + n * 31 + size_t(ascendingPos));
+                std::vector<int> pos = distinctPositions(prng, n);
+                if (ascendingPos)
+                    std::sort(pos.begin(), pos.end());
+
+                std::vector<ScoredMove> list;
+                list.reserve(n);
+                for (size_t i = 0; i < n; i++) {
+                    ScoredMove m = makeMove(pos[i], int(int16_t(uint16_t(prng()))), 0);
+                    switch (seed % 3) {
+                    case 0: {
+                        // Broad exponential softmax spectrum across [1e-7, 0.5]
+                        float logit = -float(prng() % 1600) * 0.01f;
+                        m.policy    = std::exp(logit);
+                        break;
+                    }
+                    case 1: {
+                        // Tight intra-bucket collisions sharing identical top 16 float bits
+                        uint32_t base = 0x3D800000u + (uint32_t(prng() % 4) << 16);
+                        uint32_t bits = base | uint32_t(prng() & 0xFFFFu);
+                        std::memcpy(&m.policy, &bits, 4);
+                        break;
+                    }
+                    case 2:
+                        // Heavy exact ties
+                        m.policy = float(prng() % 8) / 8.0f;
+                        break;
+                    }
+                    list.push_back(m);
+                }
+                const std::vector<ScoredMove> expected = stdSortedPolicy(list);
+
+                // Act
+                Search::radixSortByPolicy(list.data(), list.size());
+
+                // Assert
+                assert(sameBytes(list, expected));
+            }
+        }
+    }
+}
+
+void radixSortByPolicy_negativeSubnormalSignedZeroAndEqualKeys_matchesStdSort()
+{
+    // Arrange: cover every IEEE-754 non-NaN class, signed zeros with ties in both pos orders,
+    // subnormals, +/-FLT_MAX, +/-inf, and reversed-pos equal-key stress.
+    const float specials[] = {
+        -std::numeric_limits<float>::infinity(),
+        -FLT_MAX,
+        -100.5f,
+        -1.0f,
+        -FLT_MIN,
+        -std::numeric_limits<float>::denorm_min(),
+        -0.0f,
+        +0.0f,
+        -0.0f,
+        +0.0f,
+        std::numeric_limits<float>::denorm_min(),
+        FLT_MIN,
+        1e-20f,
+        0.5f,
+        1.0f,
+        FLT_MAX,
+        std::numeric_limits<float>::infinity(),
+    };
+    PRNG                    prng(20261217);
+    std::vector<int>        pos = distinctPositions(prng, std::size(specials));
+    std::vector<ScoredMove> list;
+    for (size_t i = 0; i < std::size(specials); i++) {
+        ScoredMove m = makeMove(pos[i], int(i) - 10, 0);
+        m.policy     = specials[i];
+        list.push_back(m);
+    }
+    // Verify -0.0f / +0.0f sign bit is intact in input before sorting.
+    const std::vector<ScoredMove> expected = stdSortedPolicy(list);
+
+    // Act
+    Search::radixSortByPolicy(list.data(), list.size());
+
+    // Assert
+    assert(sameBytes(list, expected));
+
+    // Also verify all-equal policies with strictly descending pos (worst-case tie-break).
+    std::vector<ScoredMove> ties;
+    for (int i = 200; i >= 0; i--) {
+        ScoredMove m = makeMove(i - 100, i, 0);
+        m.policy     = (i & 1) ? -0.0f : +0.0f;
+        ties.push_back(m);
+    }
+    const std::vector<ScoredMove> tiesExpected = stdSortedPolicy(ties);
+    Search::radixSortByPolicy(ties.data(), ties.size());
+    assert(sameBytes(ties, tiesExpected));
+}
+
+void radixSortByPolicy_nanInput_fallsBackSafelyWithoutCrash()
+{
+    // Arrange: mix quiet NaN, negative NaN, and signaling NaN payload bits with normal floats.
+    PRNG                    prng(555);
+    std::vector<int>        pos = distinctPositions(prng, 150);
+    std::vector<ScoredMove> list;
+    for (size_t i = 0; i < pos.size(); i++) {
+        ScoredMove m = makeMove(pos[i], int(int16_t(uint16_t(prng()))), 0);
+        m.policy     = float(prng() % 100) / 100.0f;
+        list.push_back(m);
+    }
+    setUnionBits(list[3], 0x7FC00000u);   // +qNaN
+    setUnionBits(list[50], 0xFFC00000u);  // -qNaN
+    setUnionBits(list[120], 0x7FA00001u); // sNaN payload
+
+    std::vector<uint64_t> beforeWords;
+    for (const ScoredMove &m : list) {
+        uint64_t w;
+        std::memcpy(&w, &m, 8);
+        beforeWords.push_back(w);
+    }
+    std::sort(beforeWords.begin(), beforeWords.end());
+
+    // Act: must not crash or corrupt any ScoredMove word.
+    Search::radixSortByPolicy(list.data(), list.size());
+
+    // Assert: exact multiset of 8-byte words preserved.
+    std::vector<uint64_t> afterWords;
+    for (const ScoredMove &m : list) {
+        uint64_t w;
+        std::memcpy(&w, &m, 8);
+        afterWords.push_back(w);
+    }
+    std::sort(afterWords.begin(), afterWords.end());
+    assert(afterWords == beforeWords);
+}
+
+void radixSortByPolicy_preservesScoreFieldBits()
+{
+    // Arrange
+    PRNG                    prng(8888);
+    std::vector<int>        pos = distinctPositions(prng, 220);
+    std::vector<ScoredMove> list;
+    const Score             edgeScores[] = {-32768, -1, 0, 1, 32767};
+    for (size_t i = 0; i < pos.size(); i++) {
+        Score      sc = i < std::size(edgeScores) ? edgeScores[i] : Score(int16_t(uint16_t(prng())));
+        ScoredMove m  = makeMove(pos[i], sc, 0);
+        m.policy      = float(int(prng() % 40) - 20) * 0.05f;
+        list.push_back(m);
+    }
+    const std::vector<ScoredMove> expected = stdSortedPolicy(list);
+
+    // Act
+    Search::radixSortByPolicy(list.data(), list.size());
+
+    // Assert: every (pos, score, policy) byte matches std::sort identically.
+    assert(sameBytes(list, expected));
+}
+
+void radixSortByScore_ascendingPosList_matchesFourPassAndStdSortByteIdentical()
+{
+    const size_t sizes[] = {0, 1, 2, 3, 122, 200, 323, MAX_MOVES};
+    for (ScoreRange range : {ScoreRange::Full, ScoreRange::Narrow}) {
+        for (size_t n : sizes) {
+            for (uint64_t seed = 1; seed <= 6; seed++) {
+                // Arrange: strictly ascending pos (like generate<ALL> / generateClassicalMain),
+                // testing both full-int16 scores and narrow constant-high-byte scores.
+                PRNG                    prng(seed * 4099 + n * 19 + size_t(range));
+                std::vector<ScoredMove> list = randomScoredList(prng, n, range);
+                std::sort(list.begin(), list.end(), [](const ScoredMove &a, const ScoredMove &b) {
+                    return a.pos < b.pos;
+                });
+                if (seed == 1) {
+                    // All scores in [0, 200]: constant high byte of (32767 - score) triggers 1-pass skip.
+                    for (ScoredMove &m : list)
+                        m.score = Score(prng() % 200);
+                }
+                const std::vector<ScoredMove> expected = stdSorted(list);
+
+                // Act
+                Search::radixSortByScore(list.data(), list.size());
+
+                // Assert
+                assert(sameBytes(list, expected));
+            }
+        }
+    }
+}
+
+void radixSortByScore_unsortedAndDuplicatePosList_fallsBackToFourPassAndMatchesReference()
+{
+    // Part A: shuffled distinct pos exercises the !posSorted 4-pass fallback.
+    for (size_t n : {size_t(2), size_t(122), size_t(225), size_t(323)}) {
+        PRNG                    prng(12345 + n);
+        std::vector<ScoredMove> list     = randomScoredList(prng, n, ScoreRange::Full);
+        const auto              expected = stdSorted(list);
+        Search::radixSortByScore(list.data(), list.size());
+        assert(sameBytes(list, expected));
+    }
+
+    // Part B: concatenated DEFEND + VCF list with duplicate pos and distinct union bits.
+    // posSorted MUST use strict `>` so duplicates take the 4-pass stable fallback and keep
+    // arrival order byte-for-byte identical to std::stable_sort.
+    {
+        std::vector<ScoredMove> list = {
+            makeMove(10, 50, 0xAAAA0001u),
+            makeMove(20, 50, 0xBBBB0002u),
+            makeMove(20, 50, 0xCCCC0003u),  // duplicate pos with equal score, ascending overall
+            makeMove(30, 50, 0xDDDD0004u),
+            makeMove(30, -5, 0xEEEE0005u),  // duplicate pos with different score
+            makeMove(30, -5, 0xFFFF0006u),
+            makeMove(40, 100, 0x11110007u),
+        };
+        std::vector<ScoredMove> expected = list;
+        std::stable_sort(expected.begin(), expected.end(), ScoredMove::ScoreComparator {});
+
+        Search::radixSortByScore(list.data(), list.size());
+        assert(sameBytes(list, expected));
+    }
+
+    // Part C: large randomized list with duplicate pos.
+    for (uint64_t seed = 1; seed <= 6; seed++) {
+        PRNG                    prng(seed * 8191);
+        std::vector<ScoredMove> list;
+        for (int i = 0; i < 200; i++) {
+            int pos   = (i / 2) * 3 - 50;  // non-decreasing with adjacent duplicates
+            int score = int(prng() % 11) - 5;
+            list.push_back(makeMove(pos, score, uint32_t(i) | (uint32_t(prng()) << 16)));
+        }
+        std::vector<ScoredMove> expected = list;
+        std::stable_sort(expected.begin(), expected.end(), ScoredMove::ScoreComparator {});
+
+        Search::radixSortByScore(list.data(), list.size());
+        assert(sameBytes(list, expected));
+    }
+}
+
+/// Deterministic mock evaluator for testing MovePicker's evaluator MAIN_MOVES / MAIN_REMAINDER.
+class MockPolicyEvaluator : public Evaluation::Evaluator
+{
+public:
+    using PolicyFn = std::function<float(const Board &, Pos)>;
+
+    MockPolicyEvaluator(int boardSize, Rule rule, PolicyFn fn)
+        : Evaluator(boardSize, rule)
+        , policyFn(std::move(fn))
+    {}
+
+    void                  initEmptyBoard() override {}
+    Evaluation::ValueType evaluateValue(const Board &, Evaluation::AccLevel) override
+    {
+        return Evaluation::ValueType(VALUE_ZERO);
+    }
+    void evaluatePolicy(const Board &board,
+                        Evaluation::PolicyBuffer &policyBuffer,
+                        Evaluation::AccLevel) override
+    {
+        for (int y = 0; y < boardSize; y++) {
+            for (int x = 0; x < boardSize; x++) {
+                if (policyBuffer.getComputeFlag(x, y))
+                    policyBuffer(x, y) = policyFn(board, Pos(x, y));
+            }
+        }
+    }
+
+private:
+    PolicyFn policyFn;
+};
+
+struct ScopedThreadEvaluator
+{
+    Search::SearchThread                 *th;
+    std::unique_ptr<Evaluation::Evaluator> saved;
+
+    ScopedThreadEvaluator(Search::SearchThread *t, std::unique_ptr<Evaluation::Evaluator> next)
+        : th(t)
+        , saved(std::move(t->evaluator))
+    {
+        th->evaluator = std::move(next);
+    }
+    ~ScopedThreadEvaluator() { th->evaluator = std::move(saved); }
+};
+
+struct ScopedPolicyCrossReset
+{
+    Rule                               rule;
+    Color                              side;
+    Evaluation::StoredPolicyCrossTable saved;
+
+    ScopedPolicyCrossReset(Rule r, Color s)
+        : rule(r)
+        , side(s)
+        , saved(Evaluation::storedPolicyCross(Evaluation::tableIndex(r, s)))
+    {}
+    ~ScopedPolicyCrossReset()
+    {
+        Evaluation::installPolicyCross(Evaluation::tableIndex(rule, side), saved);
+    }
+};
+
+struct EmittedMove
+{
+    Pos   pos;
+    Score score;
+    bool  operator==(const EmittedMove &o) const { return pos == o.pos && score == o.score; }
+};
+
+/// Independent eager-sort reference for MovePicker MAIN_MOVES (both evaluator and classical).
+std::vector<EmittedMove> referenceMainSequence(Rule                             rule,
+                                               const Board                     &board,
+                                               Pos                              ttMove,
+                                               const Search::MoveHistoryScoring &hist,
+                                               Evaluation::Evaluator           *evaluator)
+{
+    std::vector<EmittedMove> out;
+    Pos                      validTt = (ttMove != Pos::PASS && board.isLegal(ttMove)) ? ttMove : Pos::NONE;
+    if (validTt)
+        out.push_back({validTt, Score(0)});
+
+    ScoredMove  buf[MAX_MOVES];
+    ScoredMove *end  = generate<ALL>(board, buf);
+    const Color self = board.sideToMove();
+
+    Pos      counterMove   = Pos::NONE;
+    Pattern4 counterMoveP4 = NONE;
+    if (hist.counterMoveHistory) {
+        Pos lastMove = board.getLastMove();
+        if (board.isInBoard(lastMove)) {
+            const auto entry = (*hist.counterMoveHistory)[~self][lastMove.moveIndex()].get();
+            counterMove      = entry.first;
+            counterMoveP4    = entry.second;
+        }
+    }
+
+    if (evaluator) {
+        Evaluation::PolicyBuffer policy(board.size());
+        for (ScoredMove *m = buf; m < end; ++m)
+            policy.setComputeFlag(m->pos);
+        evaluator->evaluatePolicy(board, policy, Evaluation::ACC_LEVEL_BEST);
+        for (ScoredMove *m = buf; m < end; ++m)
+            m->rawScore = policy.score(m->pos);
+    }
+    else {
+        Evaluation::ClassicalPolicyScorer scorer(rule, board);
+        for (ScoredMove *m = buf; m < end; ++m) {
+            const auto [b, w] = board.pcodePair(m->pos);
+            m->rawScore = scorer.score(b, w, board.pattern4(m->pos, self), board.pattern4(m->pos, ~self));
+        }
+    }
+
+    for (ScoredMove *m = buf; m < end; ++m) {
+        int historyBonus = 0;
+        if (hist.mainHistory) {
+            auto type    = board.pattern4(m->pos, self) >= H_FLEX3 ? Search::HIST_ATTACK
+                                                                    : Search::HIST_QUIET;
+            historyBonus = hist.mainHistory->orderingBonus(self, m->pos, type);
+        }
+        int counterBonus = 0;
+        if (m->pos == counterMove && counterMoveP4 <= board.pattern4(m->pos, self))
+            counterBonus = hist.counterMoveBonus;
+        m->score = Evaluation::clampMoveScore(m->rawScore + historyBonus + counterBonus);
+    }
+
+    frozenFastPartialSort(buf, end, 0, ScoredMove::ScoreComparator {});
+
+    const bool checkForbid = (rule == RENJU && self == BLACK);
+    for (ScoredMove *m = buf; m < end; ++m) {
+        if (m->pos == validTt)
+            continue;
+        if (checkForbid && board.checkForbiddenPoint(m->pos))
+            continue;
+        out.push_back({m->pos, m->score});
+    }
+    return out;
+}
+
+std::vector<EmittedMove> drainMainPicker(Rule                             rule,
+                                         const Board                     &board,
+                                         Pos                              ttMove,
+                                         const Search::MoveHistoryScoring &hist,
+                                         bool                             expectPolicy)
+{
+    MovePicker               mp(rule, board, MovePicker::ExtraArgs<MovePicker::MAIN> {ttMove, hist});
+    std::vector<EmittedMove> out;
+    while (Pos m = mp()) {
+        out.push_back({m, mp.curMoveScore()});
+        if (m != ttMove)
+            assert(mp.hasPolicyScore() == expectPolicy);
+    }
+    return out;
+}
+
+void movePicker_evaluatorMainLazyRemainder_emitsExactSameSequenceAsEagerSort()
+{
+    Search::SearchThread *th = Search::Engine.main();
+    assert(th != nullptr);
+
+    Search::MainHistory        mainHist;
+    Search::CounterMoveHistory cmHist;
+    mainHist.clear(STANDARD);
+    cmHist.init({Pos::NONE, NONE});
+
+    // Populate deterministic history bonuses.
+    PRNG prng(4242);
+    for (int y = 0; y < 15; y++) {
+        for (int x = 0; x < 15; x++) {
+            Pos p(x, y);
+            mainHist.update(BLACK, p, Search::HIST_QUIET, int(prng() % 4000) - 2000);
+            mainHist.update(BLACK, p, Search::HIST_ATTACK, int(prng() % 4000) - 2000);
+            mainHist.update(WHITE, p, Search::HIST_QUIET, int(prng() % 4000) - 2000);
+            mainHist.update(WHITE, p, Search::HIST_ATTACK, int(prng() % 4000) - 2000);
+        }
+    }
+
+    // Scenario A: 15x15 FULL_BOARD (n > InsertionSortLimit), with ttMove = NONE / top1 / top2 / mid,
+    // both with and without history/countermove.
+    {
+        auto evalFn = [](const Board &, Pos p) -> float {
+            return float(((int(p) * 73) % 29) - 10) * 0.25f;
+        };
+        ScopedThreadEvaluator guard(th, std::make_unique<MockPolicyEvaluator>(15, STANDARD, evalFn));
+
+        Board src(15, CandidateRange::FULL_BOARD);
+        src.newGame(STANDARD);
+        for (Pos p : fixtureMoves(15))
+            src.move(STANDARD, p);
+        Board board(src, th);
+
+        Pos lastMove = board.getLastMove();
+        cmHist[~board.sideToMove()][lastMove.moveIndex()] = {Pos(6, 6), NONE};
+
+        const Search::MoveHistoryScoring histCases[] = {
+            {},
+            {&mainHist, &cmHist, 33},
+        };
+        for (const auto &hist : histCases) {
+            const auto baseSeq = referenceMainSequence(STANDARD, board, Pos::NONE, hist, th->evaluator.get());
+            assert(baseSeq.size() > InsertionSortLimit);
+            const Pos ttCases[] = {Pos::NONE, baseSeq[0].pos, baseSeq[1].pos, baseSeq[10].pos};
+            for (Pos tt : ttCases) {
+                const auto expected = referenceMainSequence(STANDARD, board, tt, hist, th->evaluator.get());
+                const auto actual   = drainMainPicker(STANDARD, board, tt, hist, true);
+                assert(actual == expected);
+            }
+        }
+    }
+
+    // Scenario B: n <= InsertionSortLimit with ALL NEGATIVE scores (bestScore < 0 pins moves[0]!).
+    {
+        auto allNegFn = [](const Board &, Pos p) -> float {
+            return -5.0f + float((int(p) * 17) % 10) * 0.25f;  // always <= -2.75 => score < 0
+        };
+        ScopedThreadEvaluator guard(th, std::make_unique<MockPolicyEvaluator>(15, FREESTYLE, allNegFn));
+
+        Board src(15, CandidateRange::SQUARE3_LINE4);
+        src.newGame(FREESTYLE);
+        src.move(FREESTYLE, Pos(7, 7));
+        src.move(FREESTYLE, Pos(8, 8));
+        Board board(src, th);
+
+        const auto baseSeq = referenceMainSequence(FREESTYLE, board, Pos::NONE, {}, th->evaluator.get());
+        assert(baseSeq.size() > 1 && baseSeq.size() <= InsertionSortLimit);
+        for (const auto &em : baseSeq)
+            assert(em.score < 0);
+
+        for (Pos tt : {Pos::NONE, baseSeq[0].pos, baseSeq[1].pos}) {
+            const auto expected = referenceMainSequence(FREESTYLE, board, tt, {}, th->evaluator.get());
+            const auto actual   = drainMainPicker(FREESTYLE, board, tt, {}, true);
+            assert(actual == expected);
+        }
+    }
+
+    // Scenario C: n <= InsertionSortLimit with mixed negative & positive scores (moves[0] < 0, best > 0).
+    {
+        auto mixedFn = [](const Board &, Pos p) -> float {
+            return (p == Pos(9, 9) || p == Pos(6, 8)) ? 3.5f : -2.0f;
+        };
+        ScopedThreadEvaluator guard(th, std::make_unique<MockPolicyEvaluator>(15, FREESTYLE, mixedFn));
+
+        Board src(15, CandidateRange::SQUARE3_LINE4);
+        src.newGame(FREESTYLE);
+        src.move(FREESTYLE, Pos(7, 7));
+        src.move(FREESTYLE, Pos(8, 8));
+        Board board(src, th);
+
+        for (Pos tt : {Pos::NONE, Pos(6, 8), Pos(9, 9)}) {
+            const auto expected = referenceMainSequence(FREESTYLE, board, tt, {}, th->evaluator.get());
+            const auto actual   = drainMainPicker(FREESTYLE, board, tt, {}, true);
+            assert(actual == expected);
+        }
+    }
+
+    // Scenario D: Renju Black where the top-2 policy moves are forbidden points (double-three).
+    {
+        Board src(15, CandidateRange::FULL_BOARD);
+        src.newGame(RENJU);
+        // Build two double-three forbidden points for Black at (7,7) and (11,11):
+        // (7,7) joins horizontal (6,7),(8,7) and vertical (7,6),(7,8) -> double-three!
+        // (11,11) joins horizontal (10,11),(12,11) and vertical (11,10),(11,12) -> double-three!
+        const Pos blackStones[] = {Pos(6, 7), Pos(8, 7), Pos(7, 6), Pos(7, 8),
+                                   Pos(10, 11), Pos(12, 11), Pos(11, 10), Pos(11, 12)};
+        const Pos whiteStones[] = {Pos(0, 0), Pos(14, 0), Pos(0, 14), Pos(14, 14),
+                                   Pos(0, 2), Pos(14, 2), Pos(0, 12), Pos(14, 12)};
+        for (size_t i = 0; i < std::size(blackStones); i++) {
+            src.move(RENJU, blackStones[i]);
+            src.move(RENJU, whiteStones[i]);
+        }
+        assert(src.sideToMove() == BLACK);
+        assert(src.checkForbiddenPoint(Pos(7, 7)));
+        assert(src.checkForbiddenPoint(Pos(11, 11)));
+
+        auto renjuFn = [](const Board &, Pos p) -> float {
+            if (p == Pos(7, 7))
+                return 20.0f;  // top-1 is forbidden
+            if (p == Pos(11, 11))
+                return 19.0f;  // top-2 is ALSO forbidden
+            return float(((int(p) * 31) % 23) - 5) * 0.25f;
+        };
+        ScopedThreadEvaluator guard(th, std::make_unique<MockPolicyEvaluator>(15, RENJU, renjuFn));
+        Board                 board(src, th);
+
+        const auto expected = referenceMainSequence(RENJU, board, Pos::NONE, {}, th->evaluator.get());
+        const auto actual   = drainMainPicker(RENJU, board, Pos::NONE, {}, true);
+        assert(actual == expected);
+        for (const auto &em : actual)
+            assert(em.pos != Pos(7, 7) && em.pos != Pos(11, 11));
+    }
+
+    // Scenario E: n == 1 and n == 0 on a 5x5 board.
+    {
+        auto tinyFn = [](const Board &, Pos p) -> float { return float(p.x() + p.y()); };
+        ScopedThreadEvaluator guard(th, std::make_unique<MockPolicyEvaluator>(5, FREESTYLE, tinyFn));
+
+        // Build a 5x5 board with no 5-in-a-row / 4-in-a-row threat and only 1 empty cell left,
+        // then fill that last cell for n == 0.
+        // Pattern avoiding any 4-in-a-row on 5x5: checkerboard with alternating 2x2-free rows.
+        // Actually use a 5x5 with 24 stones carefully placed (row-period-3 pattern):
+        // (x + 2*y) % 3 == 0 -> B, else alternate B/W so no 4-in-a-row exists for either color!
+        Board src(5, CandidateRange::FULL_BOARD);
+        src.newGame(FREESTYLE);
+        // Deterministic non-4-in-a-row fill of 24 cells (leaving (4,4) empty):
+        // Row 0: B W B W B
+        // Row 1: B W B W B
+        // Row 2: W B W B W
+        // Row 3: W B W B W
+        // Row 4: B W B W .
+        // Max run of either color in any row/col/diag is <= 3!
+        const int grid[5][5] = {
+            {1, 2, 1, 2, 1},
+            {1, 2, 1, 2, 1},
+            {2, 1, 2, 1, 2},
+            {2, 1, 2, 1, 2},
+            {1, 2, 1, 2, 0},
+        };
+        std::vector<Pos> blacks, whites;
+        for (int y = 0; y < 5; y++)
+            for (int x = 0; x < 5; x++)
+                if (grid[y][x] == 1)
+                    blacks.push_back(Pos(x, y));
+                else if (grid[y][x] == 2)
+                    whites.push_back(Pos(x, y));
+        assert(blacks.size() == 12 && whites.size() == 12);
+        for (size_t i = 0; i < 12; i++) {
+            src.move(FREESTYLE, blacks[i]);
+            src.move(FREESTYLE, whites[i]);
+        }
+        assert(src.p4Count(WHITE, A_FIVE) == 0 && src.p4Count(WHITE, B_FLEX4) == 0
+               && src.p4Count(WHITE, C_BLOCK4_FLEX3) == 0);
+
+        // n == 1
+        {
+            Board      board(src, th);
+            const auto expected = referenceMainSequence(FREESTYLE, board, Pos::NONE, {}, th->evaluator.get());
+            assert(expected.size() == 1 && expected[0].pos == Pos(4, 4));
+            const auto actual = drainMainPicker(FREESTYLE, board, Pos::NONE, {}, true);
+            assert(actual == expected);
+        }
+
+        // n == 0
+        src.move(FREESTYLE, Pos(4, 4));
+        {
+            Board      board(src, th);
+            const auto expected = referenceMainSequence(FREESTYLE, board, Pos::NONE, {}, th->evaluator.get());
+            assert(expected.empty());
+            const auto actual = drainMainPicker(FREESTYLE, board, Pos::NONE, {}, true);
+            assert(actual.empty());
+        }
+    }
+}
+
+void generateClassicalMain_withAndWithoutPolicyCrossAndHistory_matchesReferencePicker()
+{
+    for (Rule rule : {FREESTYLE, STANDARD, RENJU}) {
+        // Construct a position with rich tactical patterns AND boxed-in all-dead cells (pattern2xs == 0)
+        // surrounded by opponent stones, plus quiet cells.
+        for (CandidateRange range : {CandidateRange::SQUARE3_LINE4, CandidateRange::FULL_BOARD}) {
+            Board board(15, range);
+            board.newGame(rule);
+            // Place stones including a corner cage around (0,0) so (0,0) is DEAD in all 4 directions
+            // for Black when White walls it off, plus central tactical stones.
+            const Pos movesSeq[] = {
+                Pos(7, 7),  Pos(1, 0),
+                Pos(8, 8),  Pos(0, 1),
+                Pos(6, 7),  Pos(1, 1),
+                Pos(8, 6),  Pos(2, 0),
+                Pos(5, 8),  Pos(0, 2),
+                Pos(9, 7),  Pos(2, 2),
+                Pos(7, 9),  Pos(10, 10),
+            };
+            for (Pos p : movesSeq)
+                board.move(rule, p);
+
+            const Color self = board.sideToMove();
+            assert(board.p4Count(~self, A_FIVE) == 0 && board.p4Count(~self, B_FLEX4) == 0
+                   && board.p4Count(~self, C_BLOCK4_FLEX3) == 0);
+
+            // Verify pcodePair() (including BMI2 PEXT fast path) matches pcode<BLACK/WHITE>().
+            FOR_EVERY_CAND_POS(&board, pos)
+            {
+                const auto [pb, pw] = board.pcodePair(pos);
+                assert(pb == board.pcode<BLACK>(pos));
+                assert(pw == board.pcode<WHITE>(pos));
+            }
+
+            // Populate MainHistory & CounterMoveHistory (including tie-breaking countermove).
+            Search::MainHistory        mainHist;
+            Search::CounterMoveHistory cmHist;
+            mainHist.clear(rule);
+            cmHist.init({Pos::NONE, NONE});
+            PRNG prng(777 + int(rule) * 13 + int(range));
+            for (int y = 0; y < 15; y++) {
+                for (int x = 0; x < 15; x++) {
+                    Pos p(x, y);
+                    mainHist.update(self, p, Search::HIST_QUIET, int(prng() % 6000) - 3000);
+                    mainHist.update(self, p, Search::HIST_ATTACK, int(prng() % 6000) - 3000);
+                }
+            }
+            const Pos lastMove = board.getLastMove();
+
+            // Test all 4 combinations: policyCrossActive in {false, true} x mainHistory in {null, non-null}
+            ScopedPolicyCrossReset crossGuard(rule, self);
+            for (bool enableCross : {false, true}) {
+                Evaluation::StoredPolicyCrossTable tbl {};
+                if (enableCross) {
+                    for (size_t i = 0; i < tbl.size(); i++)
+                        tbl[i] = Score(int((i * 19) % 41) - 20);
+                }
+                Evaluation::installPolicyCross(Evaluation::tableIndex(rule, self), tbl);
+
+                for (bool enableHist : {false, true}) {
+                    for (Pattern4 cmReqP4 : {NONE, H_FLEX3}) {
+                        cmHist[~self][lastMove.moveIndex()] = {Pos(7, 6), cmReqP4};
+                        Search::MoveHistoryScoring hist {
+                            enableHist ? &mainHist : nullptr,
+                            enableHist ? &cmHist : nullptr,
+                            35,
+                        };
+                        const auto expected = referenceMainSequence(rule, board, Pos::NONE, hist, nullptr);
+                        const auto actual   = drainMainPicker(rule, board, Pos::NONE, hist, false);
+                        assert(actual == expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void runMoveSortTests()
@@ -739,4 +1427,14 @@ void runMoveSortTests()
 #else
     std::printf("    (insertionBranchByScore cases skipped: not an AVX-512 build)\n");
 #endif
+
+    std::printf("\n== PERF-06 policy radix sort & lazy move picking ==\n");
+    RUN_TEST(radixSortByPolicy_randomPositiveSoftmaxPolicies_matchesStdSortByteIdentical);
+    RUN_TEST(radixSortByPolicy_negativeSubnormalSignedZeroAndEqualKeys_matchesStdSort);
+    RUN_TEST(radixSortByPolicy_nanInput_fallsBackSafelyWithoutCrash);
+    RUN_TEST(radixSortByPolicy_preservesScoreFieldBits);
+    RUN_TEST(radixSortByScore_ascendingPosList_matchesFourPassAndStdSortByteIdentical);
+    RUN_TEST(radixSortByScore_unsortedAndDuplicatePosList_fallsBackToFourPassAndMatchesReference);
+    RUN_TEST(movePicker_evaluatorMainLazyRemainder_emitsExactSameSequenceAsEagerSort);
+    RUN_TEST(generateClassicalMain_withAndWithoutPolicyCrossAndHistory_matchesReferencePicker);
 }

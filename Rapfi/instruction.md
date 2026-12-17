@@ -8,6 +8,8 @@ to a detail file under `docs/instruction/`. Read the matching entry here before 
 
 ## Done
 
+- [PERF-06 — Move ordering & sorting: MCTS float radix sort, 2-pass `radixSortByScore`, `mix9svq` lazy Pick-1/Pick-2 & `generateClassicalMain`](docs/instruction/PERF-06-radix-policy-sort-and-lazy-pick.md) — done 2026-12-17 (see todo results; Pick-2 and `NO_INLINE`+BMI2 `pcodePair` kept, all-dead branch rejected)
+- [PERF-05 — AB hot-path micro-bottlenecks: LMP `idivl` & early `break`, single-writer `numNodes`, QVCF 0/1-move skip](docs/instruction/PERF-05-ab-hotpath-lmp-atomic-qvcf.md) — done 2026-12-17 (see todo results; `!oppo4` `ss->moveP4` clear + `skipMove` `continue` kept for exact bit-identity)
 - [VCN-04 — VCN reports a near-certain attacker win while the defender still has a defence](docs/instruction/VCN-04-false-positive-win.md) — done 2026-11-11 (option G; see todo results; stage 2 solver present, default budget 0; item 7 accepted by the user as measured)
 - [CMD-02 — Swap2 "put two" nested search runs outside `thinking` and `protocolMutex`](docs/instruction/CMD-02-swap2-puttwo-nested-search.md) — closed 2026-11-09 (user): branch unreachable, no code change
 - [CMD-01 — Engine stalls without sending a best move under a pipe harness](docs/instruction/CMD-01-engine-stall-no-bestmove.md) — done 2026-11-09 (see todo results; reduced scope approved by the user)

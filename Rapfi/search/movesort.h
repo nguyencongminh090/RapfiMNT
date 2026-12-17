@@ -34,6 +34,13 @@ namespace Search {
 /// is a no-op. Defined NO_INLINE in movepick.cpp so its stack arrays stay out of search frames.
 void radixSortByScore(ScoredMove *begin, size_t n);
 
+/// Sort `n` moves best-first under ScoredMove::PolicyComparator (policy descending, then pos
+/// ascending) using a 2-pass LSD radix sort over the order-preserving top-16 bits of IEEE-754
+/// float followed by a linear insertion-sort fixup. Normalizes -0.0f to +0.0f for ordering
+/// while preserving all 8 bytes of every ScoredMove (including score and -0.0f sign bit).
+/// Falls back to std::sort if any policy is NaN. Requires n <= MAX_MOVES; n <= 1 is a no-op.
+void radixSortByPolicy(ScoredMove *begin, size_t n);
+
 #ifdef USE_AVX512
 /// PERF-02: byte-identical replacement of fastPartialSort's insertion branch (n <=
 /// InsertionSortLimit) under ScoredMove::ScoreComparator. That loop is exactly
@@ -78,11 +85,12 @@ void fastPartialSort(ScoredMove *begin, ScoredMove *end, Score limit, Comparator
             }
     }
     else if (nMoves <= SortLimit) {
-        // PERF-01: same unique order as std::sort (strict total order on distinct pos), but
-        // without introsort's mispredicted partition branches. PolicyComparator keeps std::sort:
-        // its float key (+0/-0, NaN) has no equivalent integer packing.
+        // PERF-01 / PERF-06: same unique order as std::sort (strict total order on distinct pos),
+        // without introsort's mispredicted partition branches.
         if constexpr (std::is_same_v<Comparator, ScoredMove::ScoreComparator>)
             radixSortByScore(begin, nMoves);
+        else if constexpr (std::is_same_v<Comparator, ScoredMove::PolicyComparator>)
+            radixSortByPolicy(begin, nMoves);
         else
             std::sort(begin, end, comp);
     }

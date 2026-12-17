@@ -30,6 +30,9 @@
 #include <cassert>
 #include <cstring>
 #include <memory>
+#ifdef USE_BMI2
+    #include <immintrin.h>
+#endif
 #include <string>
 #include <utility>
 
@@ -206,6 +209,13 @@ public:
         return Pattern4((pattern4x2[pos] >> (4 * side)) & 0xF);
     }
 
+    /// Both sides' Pattern4 at pos packed into one byte (black in low nibble, white in high nibble).
+    inline uint8_t pattern4Pair(Pos pos) const
+    {
+        assert(pos >= 0 && pos < FULL_BOARD_CELL_COUNT);
+        return pattern4x2[pos];
+    }
+
     /// Read consecutive packed Pattern4 pairs, with black in the low nibble of each byte.
     template <size_t N>
     std::array<uint8_t, N> pattern4Pairs(Pos first) const
@@ -253,6 +263,14 @@ public:
         uint32_t row;
         std::memcpy(&row, pattern2xs[pos], sizeof(row));
 
+#ifdef USE_BMI2
+        // PCODE is order-independent across the four directions, so extracting the four
+        // low (black) / high (white) nibbles with PEXT indexes the exact same table entry.
+        const auto    *flat     = reinterpret_cast<const PatternConfig::PCodeP4 *>(PatternConfig::PCODE);
+        const uint32_t blackIdx = _pext_u32(row, 0x0F0F0F0Fu);
+        const uint32_t whiteIdx = _pext_u32(row, 0xF0F0F0F0u);
+        return {flat[blackIdx].pcode(), flat[whiteIdx].pcode()};
+#else
         Pattern2x a, b, c, d;
         uint8_t   ab = uint8_t(row), bb = uint8_t(row >> 8), cb = uint8_t(row >> 16),
                 db = uint8_t(row >> 24);
@@ -263,6 +281,7 @@ public:
 
         return {PatternConfig::PCODE[a.patBlack][b.patBlack][c.patBlack][d.patBlack].pcode(),
                 PatternConfig::PCODE[a.patWhite][b.patWhite][c.patWhite][d.patWhite].pcode()};
+#endif
     }
 
     /// Check if the pos is in the region of current board size.

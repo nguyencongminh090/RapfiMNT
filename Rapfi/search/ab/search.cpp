@@ -1372,7 +1372,7 @@ Value search(Board       &board,
     const uint64_t policyTraceNodeStart  = thisThread->numNodes.load(std::memory_order_relaxed);
     const Time     policyTraceEventStart = policyTraceEnabled ? now() : Time(0);
 #endif
-    thisThread->numNodes.fetch_add(1, std::memory_order_relaxed);
+    thisThread->incrementNodes();
 
     Color    self = board.sideToMove(), oppo = ~self;
     uint16_t oppo5 = board.p4Count(oppo, A_FIVE);           // opponent five
@@ -1643,7 +1643,30 @@ moves_loop:
 
     // Step 11. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
-    while (Pos move = mp()) {
+    while (true) {
+#ifndef POLICY_TRAINING
+        if (canEarlyBreakMoveCountPruning(RootNode,
+                                          db.checkChild,
+                                          skipMove,
+                                          bestValue,
+                                          moveCount,
+                                          depth,
+                                          improvement > 0)) {
+            // Preserve the reused SearchStack::moveP4 state left by the original continue-loop:
+            // null-move pruning (Step 9) does not reset ss->moveP4, so a later sibling at the
+            // same ply can observe this slot via (ss - 2)->moveP4. Under !oppo4, MAIN_MOVES
+            // always trailed off on a NONE/NONE cell; under oppo4, a forced 1-move reply kept
+            // its pattern4 untouched.
+            if (!oppo4) {
+                ss->moveP4[BLACK] = NONE;
+                ss->moveP4[WHITE] = NONE;
+            }
+            break;
+        }
+#endif
+        Pos move = mp();
+        if (!move)
+            break;
 #ifdef POLICY_TRAINING
         initializePolicyTraceEvent<NT>(mp,
                                        ss,
@@ -1746,13 +1769,17 @@ moves_loop:
         // Also skip pruning if there might be a child database record we want to read.
         if (!RootNode && !db.checkChild && bestValue > VALUE_MATED_IN_MAX_PLY) {
             // Move count pruning: skip move if movecount is above threshold (~107 elo)
-            if (moveCount >= futilityMoveCount(depth, improvement > 0)) {
 #ifdef POLICY_TRAINING
+            if (moveCount >= futilityMoveCount(depth, improvement > 0)) {
                 currentPolicyTrace.disposition = Tuning::PolicyTraceDisposition::MoveCountPruned;
                 storePolicyTrace(policyTraceCandidate, currentPolicyTrace, deferredPolicyTrace);
-#endif
                 continue;
             }
+#else
+            if (skipMove && moveCount >= futilityMoveCount(depth, improvement > 0))
+                continue;
+            assert(skipMove || moveCount < futilityMoveCount(depth, improvement > 0));
+#endif
 
             // Skip trivial moves at lower depth (~2 elo at LTC)
             // (the VCN defender's pass looks trivial but is the main refutation, never prune it)
@@ -2211,7 +2238,7 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
     const uint64_t policyTraceNodeStart  = thisThread->numNodes.load(std::memory_order_relaxed);
     const Time     policyTraceEventStart = policyTraceEnabled ? now() : Time(0);
 #endif
-    thisThread->numNodes.fetch_add(1, std::memory_order_relaxed);
+    thisThread->incrementNodes();
 
     Color self      = board.sideToMove();
     int   moveCount = 0;
@@ -2481,7 +2508,7 @@ Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
     // Step 1. Initialize node
     SearchThread        *thisThread = board.thisThread();
     const SearchOptions &options    = thisThread->options();
-    thisThread->numNodes.fetch_add(1, std::memory_order_relaxed);
+    thisThread->incrementNodes();
 
     Color    self = board.sideToMove(), oppo = ~self;
     uint16_t oppo5 = board.p4Count(oppo, A_FIVE);  // opponent five

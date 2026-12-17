@@ -123,6 +123,12 @@ public:
 
     /// Nodes count searched by this thread
     std::atomic<uint64_t> numNodes;
+    /// Single-writer node increment. Only the owning thread updates numNodes during search;
+    /// other threads only read it via relaxed loads. Avoids a `lock incq` RMW barrier per node.
+    void incrementNodes() noexcept
+    {
+        numNodes.store(numNodes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
     /// Maximum depth reached by this thread
     int selDepth;
 };

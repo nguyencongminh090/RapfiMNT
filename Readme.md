@@ -65,7 +65,8 @@ The work below is merged into this repository. Each item links to its task docum
 
 ### Performance
 
-+ **Move-ordering speedups** ([PERF-01](Rapfi/docs/todo/PERF-01-movepick-branch-miss.md), [PERF-02](Rapfi/docs/todo/PERF-02-insertion-branch-sort.md)). An LSD radix sort in the middle branch and a branchless AVX-512 insertion branch of `fastPartialSort` give about +17% nodes per second on the built-in benchmark, with bit-identical results.
++ **Move-ordering speedups** ([PERF-01](Rapfi/docs/todo/PERF-01-movepick-branch-miss.md), [PERF-02](Rapfi/docs/todo/PERF-02-insertion-branch-sort.md), [PERF-06](Rapfi/docs/todo/PERF-06-radix-policy-sort-and-lazy-pick.md)). An LSD radix sort (now 2-pass when `pos` is ascending) and branchless AVX-512 insertion branch for `ScoreComparator`, IEEE-754 float radix sort (`radixSortByPolicy`, about -9% MCTS 1T cycles / -44% branch misses together with PERF-05), lazy Pick-1/Pick-2 (`MAIN_REMAINDER` + AVX-512 `pickBestExcluding`) for evaluator AB, and `NO_INLINE` hoisted `generateClassicalMain` with BMI2 `_pext_u32` `pcodePair`, with identical results on the regression suites.
++ **AB hot-path micro-optimizations** ([PERF-05](Rapfi/docs/todo/PERF-05-ab-hotpath-lmp-atomic-qvcf.md)). Shift-based `futilityMoveCount` (`sarx`, removing `idivl`), pre-`MovePicker` LMP early `break`, single-writer relaxed `SearchThread::incrementNodes()` (removing `lock incq`), and QVCF 0/1-move skip. Combined PERF-05 + PERF-06 cuts Classical AB `BENCH` cycles/instructions by ~20% with identical benchmark results (see [results note](Rapfi/docs/notes/2026-12-17-perf05-perf06-results.md)).
 + **VNNI signed-input affine layer** ([EVAL-01](Rapfi/docs/todo/EVAL-01-vnni-i8i8-input-bias.md)). NNUE evaluation uses a +128 input-bias trick, so one `vpdpbusd` replaces a sign-split sequence on VNNI builds.
 + **PGO builds** ([BUILD-01](Rapfi/docs/todo/BUILD-01-pgo-build.md)). Adds the `PGO_MODE` CMake option and `Rapfi/scripts/pgo_build.sh`, which give about +3.6% nodes per second over a plain release build. With `PGO_NET_DIR` the training also runs the network evaluator, which avoids a slowdown on NNUE builds.
 
@@ -76,7 +77,7 @@ The work below is merged into this repository. Each item links to its task docum
 
 ### Testing
 
-+ **Unit tests** (`BUILD_TESTS`) covering root-move generation, move analysis, SIMD linear layers, VCN, move sorting, razoring and the MCTS node, edge and table code (319 tests at the time of writing).
++ **Unit tests** (`BUILD_TESTS`) covering root-move generation, move analysis, SIMD linear layers, VCN, move sorting, razoring, best-thread selection, AB hot-path helpers, protocol and MCTS node, edge and table code (345 tests).
 
 Task status and planned work are listed in [`Rapfi/TODO.md`](Rapfi/TODO.md). Process and design notes are in [`Rapfi/docs/`](Rapfi/docs/README.md).
 

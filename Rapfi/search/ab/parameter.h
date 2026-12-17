@@ -184,7 +184,22 @@ inline const auto FutilityMC = []() {
 /// futility move count will be directly pruned.
 constexpr int futilityMoveCount(Depth d, bool improving)
 {
-    return FutilityMC[std::max(int(d), 0)] / (2 - improving);
+    return FutilityMC[std::max(int(d), 0)] >> (!improving);
+}
+
+/// Whether move-count pruning is guaranteed to prune the next move (and all remaining moves)
+/// before calling MovePicker. Once true, moveCount strictly increases, depth never increases,
+/// improvement is constant, and bestValue never decreases, so no remaining move can be searched.
+constexpr bool canEarlyBreakMoveCountPruning(bool  rootNode,
+                                             bool  dbCheckChild,
+                                             Pos   skipMove,
+                                             Value bestValue,
+                                             int   moveCount,
+                                             Depth depth,
+                                             bool  improving)
+{
+    return !rootNode && !dbCheckChild && !skipMove && bestValue > VALUE_MATED_IN_MAX_PLY
+           && moveCount + 1 >= futilityMoveCount(depth, improving);
 }
 
 /// Singular extension margin

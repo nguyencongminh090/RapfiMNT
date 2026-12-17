@@ -57,7 +57,9 @@ enum Stages {
     DEFENDB4F3_MOVES,
     QVCF_TT,
     QVCF_MOVES,
+    MAIN_PICK2,
     MAIN_REMAINDER,
+    MAIN_REMAINDER_2,
     ALLMOVES,
 };
 
@@ -86,15 +88,80 @@ void markFirstMoveOneHot(ScoredMove *curMove, ScoredMove *endMove)
         m->policy = m == curMove ? 1.0f : 0.0f;
 }
 
+/// Find the best move in [begin, end) excluding `excluded` under ScoreComparator when the list
+/// is in strictly ascending `pos` order (first equal score wins). Requires end - begin >= 2.
+ScoredMove *pickBestExcluding(ScoredMove *begin, ScoredMove *end, const ScoredMove *excluded)
+{
+    const size_t n       = size_t(end - begin);
+    const size_t exclIdx = size_t(excluded - begin);
+    assert(n >= 2 && exclIdx < n && n <= MAX_MOVES);
+
+#ifdef USE_AVX512
+    // Pack each move as signed int32 `(int32_t(score) << 16) | (65535 - idx)`.
+    // Since idx < MAX_MOVES (485), 65535 - idx >= 65051 > 0, so every real key is strictly
+    // greater than INT32_MIN, higher score wins, and ties break to smaller idx (smaller pos).
+    const __m512i evenIdx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14,
+                                              16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i hiMask  = _mm512_set1_epi32(int32_t(0xFFFF0000u));
+    const __m512i minKey  = _mm512_set1_epi32(std::numeric_limits<int32_t>::min());
+    const __m512i step16  = _mm512_set1_epi32(16);
+    const __m512i exclInv = _mm512_set1_epi32(65535 - int32_t(exclIdx));
+    __m512i       invIdx  = _mm512_setr_epi32(65535, 65534, 65533, 65532, 65531, 65530, 65529, 65528,
+                                              65527, 65526, 65525, 65524, 65523, 65522, 65521, 65520);
+    __m512i       bestVec = minKey;
+
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512i  v0     = _mm512_loadu_si512(begin + i);
+        __m512i  v1     = _mm512_loadu_si512(begin + i + 8);
+        __m512i  packed = _mm512_permutex2var_epi32(v0, evenIdx, v1);
+        __m512i  keys   = _mm512_or_si512(_mm512_and_si512(packed, hiMask), invIdx);
+        __mmask16 isExcl = _mm512_cmpeq_epi32_mask(invIdx, exclInv);
+        keys            = _mm512_mask_mov_epi32(keys, isExcl, minKey);
+        bestVec         = _mm512_max_epi32(bestVec, keys);
+        invIdx          = _mm512_sub_epi32(invIdx, step16);
+    }
+
+    int32_t bestKey = _mm512_reduce_max_epi32(bestVec);
+    for (; i < n; i++) {
+        if (i == exclIdx)
+            continue;
+        const int32_t k = (int32_t(begin[i].score) << 16) | (65535 - int32_t(i));
+        if (k > bestKey)
+            bestKey = k;
+    }
+    const size_t bestIdx = 65535u - uint32_t(bestKey & 0xFFFFu);
+    assert(bestIdx < n && bestIdx != exclIdx);
+    return begin + bestIdx;
+#else
+    ScoredMove *best      = (excluded == begin) ? begin + 1 : begin;
+    Score       bestScore = std::numeric_limits<Score>::lowest();
+    for (ScoredMove *m = begin; m < excluded; ++m) {
+        if (m->score > bestScore) {
+            bestScore = m->score;
+            best      = m;
+        }
+    }
+    for (ScoredMove *m = const_cast<ScoredMove *>(excluded) + 1; m < end; ++m) {
+        if (m->score > bestScore) {
+            bestScore = m->score;
+            best      = m;
+        }
+    }
+    return best;
+#endif
+}
+
 }  // namespace
 
 namespace Search {
 
-/// LSD radix sort under ScoreComparator (PERF-01). Each move is packed into a 64-bit key:
-/// [63:48] = 32767 - score (ascending key = descending score), [47:32] = pos ^ 0x8000 (ascending
-/// key = ascending signed pos), [31:0] = the rawScore/policy union bits, carried but not sorted
-/// on. Up to four stable 8-bit passes over bits 32..63; a pass whose digit is the same for every
-/// key is skipped. Unlike introsort it has almost no data-dependent branches.
+/// LSD radix sort under ScoreComparator (PERF-01 / PERF-06). Each move is packed into a 64-bit
+/// key: [63:48] = 32767 - score (ascending key = descending score), [47:32] = pos ^ 0x8000
+/// (ascending key = ascending signed pos), [31:0] = the rawScore/policy union bits, carried but
+/// not sorted on. When `pos` is already strictly ascending (95%+ of calls, e.g. generate<ALL> /
+/// generateClassicalMain), LSD stability makes the two pos passes the identity so only 2 passes
+/// on `score` run. Unsorted or duplicate-pos lists fall back to all 4 stable passes.
 NO_INLINE void radixSortByScore(ScoredMove *begin, size_t n)
 {
     static_assert(sizeof(ScoredMove) == 8, "radix key packs a whole ScoredMove into 64 bits");
@@ -106,35 +173,51 @@ NO_INLINE void radixSortByScore(ScoredMove *begin, size_t n)
         return;
 
     uint64_t keys[MAX_MOVES], tmp[MAX_MOVES];
-    uint16_t hist[4][256] = {};
+    uint16_t histScore[2][256] = {};
 
+    bool posSorted = true;
+    int  prevPos   = std::numeric_limits<int>::min();
     for (size_t i = 0; i < n; i++) {
         uint32_t unionBits;
         std::memcpy(&unionBits, reinterpret_cast<const char *>(&begin[i]) + 4, 4);
-        uint32_t hi = (uint32_t(uint16_t(32767 - int(begin[i].score))) << 16)
-                      | uint32_t(uint16_t(int16_t(begin[i].pos)) ^ 0x8000u);
-        keys[i] = (uint64_t(hi) << 32) | unionBits;
-        hist[0][hi & 255]++;
-        hist[1][(hi >> 8) & 255]++;
-        hist[2][(hi >> 16) & 255]++;
-        hist[3][(hi >> 24) & 255]++;
+        const int      curPos   = int(int16_t(begin[i].pos));
+        posSorted &= (curPos > prevPos);
+        prevPos                 = curPos;
+        const uint16_t scoreKey = uint16_t(32767 - int(begin[i].score));
+        const uint32_t hi       = (uint32_t(scoreKey) << 16)
+                                  | uint32_t(uint16_t(int16_t(begin[i].pos)) ^ 0x8000u);
+        keys[i]                 = (uint64_t(hi) << 32) | unionBits;
+        histScore[0][scoreKey & 255]++;
+        histScore[1][scoreKey >> 8]++;
     }
 
     uint64_t *src = keys, *dst = tmp;
-    for (int pass = 0; pass < 4; pass++) {
-        const int shift = 32 + 8 * pass;
-        if (hist[pass][(src[0] >> shift) & 255] == n)
-            continue;  // every key shares this digit: the pass would be the identity
+    auto      radixPass = [&](const uint16_t hist[256], auto extractDigit) {
+        if (hist[extractDigit(src[0])] == n)
+            return;  // every key shares this digit: the pass would be the identity
 
         uint16_t offset[256], sum = 0;
         for (int d = 0; d < 256; d++) {
             offset[d] = sum;
-            sum += hist[pass][d];
+            sum += hist[d];
         }
         for (size_t i = 0; i < n; i++)
-            dst[offset[(src[i] >> shift) & 255]++] = src[i];
+            dst[offset[extractDigit(src[i])]++] = src[i];
         std::swap(src, dst);
+    };
+
+    if (!posSorted) {
+        uint16_t histPos[2][256] = {};
+        for (size_t i = 0; i < n; i++) {
+            histPos[0][(src[i] >> 32) & 255]++;
+            histPos[1][(src[i] >> 40) & 255]++;
+        }
+        radixPass(histPos[0], [](uint64_t k) { return (k >> 32) & 255; });
+        radixPass(histPos[1], [](uint64_t k) { return (k >> 40) & 255; });
     }
+
+    radixPass(histScore[0], [](uint64_t k) { return (k >> 48) & 255; });
+    radixPass(histScore[1], [](uint64_t k) { return k >> 56; });
 
     for (size_t i = 0; i < n; i++) {
         const uint64_t k         = src[i];
@@ -143,6 +226,83 @@ NO_INLINE void radixSortByScore(ScoredMove *begin, size_t n)
         m.pos   = Pos(int16_t(uint16_t(((k >> 32) & 0xFFFF) ^ 0x8000u)));
         m.score = Score(32767 - int((k >> 48) & 0xFFFF));
         std::memcpy(reinterpret_cast<char *>(&m) + 4, &unionBits, 4);
+    }
+}
+
+/// PERF-06: 2-pass LSD radix sort on the inverted top 16 bits of IEEE-754 float followed by a
+/// linear insertion-sort fixup using PolicyComparator. Preserves all 8 bytes of every ScoredMove
+/// (including score and -0.0f sign bit) and falls back to std::sort if any policy is NaN.
+NO_INLINE void radixSortByPolicy(ScoredMove *begin, size_t n)
+{
+    static_assert(sizeof(ScoredMove) == 8, "radix sort copies ScoredMove as 64-bit words");
+    static_assert(offsetof(ScoredMove, policy) == 4,
+                  "radixSortByPolicy assumes policy sits at byte offset 4");
+    static_assert(MAX_MOVES <= UINT16_MAX, "index and histogram counters are 16-bit");
+    assert(n <= MAX_MOVES);
+    if (n <= 1)
+        return;
+
+    uint32_t   keys[MAX_MOVES], tmp[MAX_MOVES];
+    ScoredMove orig[MAX_MOVES];
+    uint16_t   hist[2][256] = {};
+    bool       hasNaN       = false;
+
+    for (size_t i = 0; i < n; i++) {
+        orig[i] = begin[i];
+        uint32_t bits;
+        std::memcpy(&bits, reinterpret_cast<const char *>(&begin[i]) + 4, 4);
+        hasNaN |= ((bits & 0x7FFFFFFFu) > 0x7F800000u);
+        // Normalize -0.0f to +0.0f for ordering only (orig[i] retains exact original bits).
+        const uint32_t normBits = (bits == 0x80000000u) ? 0u : bits;
+        const uint32_t mask     = uint32_t(-int32_t(normBits >> 31)) | 0x80000000u;
+        const uint32_t descKey  = ~(normBits ^ mask);
+        const uint32_t top16    = descKey >> 16;
+        keys[i]                 = (top16 << 16) | uint32_t(i);
+        hist[0][top16 & 255]++;
+        hist[1][top16 >> 8]++;
+    }
+
+    if (hasNaN) {
+        std::sort(begin, begin + n, ScoredMove::PolicyComparator {});
+        return;
+    }
+
+    uint32_t *src = keys, *dst = tmp;
+    if (hist[0][(src[0] >> 16) & 255] != n) {
+        uint16_t offset[256], sum = 0;
+        for (int d = 0; d < 256; d++) {
+            offset[d] = sum;
+            sum += hist[0][d];
+        }
+        for (size_t i = 0; i < n; i++)
+            dst[offset[(src[i] >> 16) & 255]++] = src[i];
+        std::swap(src, dst);
+    }
+    if (hist[1][src[0] >> 24] != n) {
+        uint16_t offset[256], sum = 0;
+        for (int d = 0; d < 256; d++) {
+            offset[d] = sum;
+            sum += hist[1][d];
+        }
+        for (size_t i = 0; i < n; i++)
+            dst[offset[src[i] >> 24]++] = src[i];
+        std::swap(src, dst);
+    }
+
+    for (size_t i = 0; i < n; i++)
+        begin[i] = orig[src[i] & 0xFFFFu];
+
+    const ScoredMove::PolicyComparator comp {};
+    for (size_t i = 1; i < n; i++) {
+        const ScoredMove cur = begin[i];
+        if (!(cur.policy < begin[i - 1].policy) && comp(cur, begin[i - 1])) {
+            size_t j = i;
+            do {
+                begin[j] = begin[j - 1];
+                --j;
+            } while (j > 0 && comp(cur, begin[j - 1]));
+            begin[j] = cur;
+        }
     }
 }
 
@@ -498,29 +658,136 @@ auto MovePicker::orderingScorer(Color self, [[maybe_unused]] bool trace)
 }
 
 /// Score ordinary classical candidates during generation. Keep their order for the tail sort.
-ScoredMove *MovePicker::generateClassicalMain()
+/// Kept NO_INLINE so the tight candidate loop gets a full GPR budget instead of spilling inside
+/// MovePicker::operator()().
+NO_INLINE ScoredMove *MovePicker::generateClassicalMain()
 {
     const Color                       self = board.sideToMove();
     Evaluation::ClassicalPolicyScorer scorer(rule, board);
-    auto        scoreMove = orderingScorer<ScoreType(MAIN_HISTORY | COUNTER_MOVE)>(self, false);
-    ScoredMove *best      = moves;
-    ScoredMove *out       = moves;
-    Score       bestScore = std::numeric_limits<Score>::lowest();
-    FOR_EVERY_CAND_POS(&board, pos)
-    {
-        ScoredMove &m = *out++;
-        m.pos         = pos;
-        m.rawScore    = classicalMoveScore(scorer, board, self, pos);
-        scoreMove(m);
-        // Candidates arrive in ascending Pos order, so the first equal score wins.
-        if (m.score > bestScore) {
-            bestScore = m.score;
-            best      = &m;
+
+    Pos      counterMove   = Pos::NONE;
+    Pattern4 counterMoveP4 = NONE;
+    if (historyScoring.counterMoveHistory) {
+        Pos lastMove = board.getLastMove();
+        if (board.isInBoard(lastMove)) {
+            const auto entry =
+                (*historyScoring.counterMoveHistory)[~self][lastMove.moveIndex()].get();
+            counterMove   = entry.first;
+            counterMoveP4 = entry.second;
         }
     }
+
+    const int   selfShift   = 4 * self;
+    const int   oppoShift   = 4 * (~self);
+    const int   cmBonus     = historyScoring.counterMoveBonus;
+    const auto *mainHistory = historyScoring.mainHistory;
+    const auto &crossTable  = scorer.policyCrossTable();
+
+    // PERF-06: hoist loop-invariant policyCrossActive and mainHistory null checks outside
+    // FOR_EVERY_CAND_POS, keep best/bestScore/out in local registers, and read pattern4x2[pos]
+    // at most once per candidate.
+    auto run = [&](auto crossTag, auto histTag) -> ScoredMove * {
+        constexpr bool CrossActive = decltype(crossTag)::value;
+        constexpr bool HasHistory  = decltype(histTag)::value;
+
+        ScoredMove *out       = moves;
+        ScoredMove *best      = moves;
+        Score       bestScore = std::numeric_limits<Score>::lowest();
+
+        FOR_EVERY_CAND_POS(&board, pos)
+        {
+            ScoredMove &m             = *out++;
+            m.pos                     = pos;
+            const auto [black, white] = board.pcodePair(pos);
+            int raw                   = scorer.baseScoreUnclamped(black, white);
+
+            Pattern4 selfP4 = NONE;
+            if constexpr (CrossActive) {
+                const uint8_t  p4pair = board.pattern4Pair(pos);
+                selfP4                = Pattern4((p4pair >> selfShift) & 0xF);
+                const Pattern4 oppoP4 = Pattern4((p4pair >> oppoShift) & 0xF);
+                raw += crossTable[selfP4][oppoP4];
+            }
+            else if constexpr (HasHistory) {
+                selfP4 = board.pattern4(pos, self);
+            }
+
+            const Score rawScore = Evaluation::clampMoveScore(raw);
+            m.rawScore           = rawScore;
+
+            int total = rawScore;
+            if constexpr (HasHistory) {
+                const auto type = selfP4 >= H_FLEX3 ? HIST_ATTACK : HIST_QUIET;
+                total += mainHistory->orderingBonus(self, pos, type);
+            }
+            if (pos == counterMove) {
+                if constexpr (!CrossActive && !HasHistory)
+                    selfP4 = board.pattern4(pos, self);
+                if (counterMoveP4 <= selfP4)
+                    total += cmBonus;
+            }
+            const Score score = Evaluation::clampMoveScore(total);
+            m.score           = score;
+
+            // Candidates arrive in ascending Pos order, so the first equal score wins.
+            if (score > bestScore) {
+                bestScore = score;
+                best      = &m;
+            }
+        }
+
+        endMove = out;
+        // A short insertion sort keeps the original first move if no score reaches zero.
+        if (size_t(out - moves) <= InsertionSortLimit && bestScore < 0)
+            return moves;
+        return best;
+    };
+
+    if (scorer.policyCrossActive()) {
+        return mainHistory ? run(std::true_type {}, std::true_type {})
+                           : run(std::true_type {}, std::false_type {});
+    }
+    return mainHistory ? run(std::false_type {}, std::true_type {})
+                       : run(std::false_type {}, std::false_type {});
+}
+
+/// Generate and score ordinary evaluator candidates in generation order, returning the move
+/// that will land at moves[0] after fastPartialSort(..., 0, ScoreComparator{}).
+ScoredMove *MovePicker::generateEvaluatorMain(Evaluation::Evaluator *evaluator)
+{
+    using Evaluation::PolicyBuffer;
+    const Color  self = board.sideToMove();
+    PolicyBuffer policy(board.size());
+    ScoredMove  *out = moves;
+    FOR_EVERY_CAND_POS(&board, pos)
+    {
+        *out++ = pos;
+        policy.setComputeFlag(pos);
+    }
     endMove = out;
+    if (endMove == moves)
+        return moves;
+
+    evaluator->evaluatePolicy(board,
+                              policy,
+                              useSmallPolicy ? Evaluation::ACC_LEVEL_HIGH
+                                             : Evaluation::ACC_LEVEL_BEST);
+    hasPolicy = true;
+
+    auto        scoreMove = orderingScorer<ScoreType(MAIN_HISTORY | COUNTER_MOVE)>(self, false);
+    ScoredMove *best      = moves;
+    Score       bestScore = std::numeric_limits<Score>::lowest();
+    for (ScoredMove *m = moves; m < endMove; ++m) {
+        m->rawScore = policy.score(m->pos);
+        scoreMove(*m);
+        // Candidates arrive in ascending Pos order, so the first equal score wins.
+        if (m->score > bestScore) {
+            bestScore = m->score;
+            best      = m;
+        }
+    }
     // A short insertion sort keeps the original first move if no score reaches zero.
-    if (size_t(out - moves) <= InsertionSortLimit && bestScore < 0)
+    if (size_t(endMove - moves) <= InsertionSortLimit && bestScore < 0)
         return moves;
     return best;
 }
@@ -627,18 +894,25 @@ top:
 
         curMove = moves;
         if (!useNormalizedPolicy && !vcnAttackOrder
-            && (!board.thisThread() || !board.thisThread()->evaluator)
 #ifdef POLICY_TRAINING
             && (!board.thisThread() || !board.thisThread()->engine.policyTraceSession())
 #endif
         ) {
+            Evaluation::Evaluator *evaluator =
+                board.thisThread() ? board.thisThread()->evaluator.get() : nullptr;
             // Keep generation order intact so a second inspection can reproduce the entire tail.
-            curMove = generateClassicalMain();
+            curMove = evaluator ? generateEvaluatorMain(evaluator) : generateClassicalMain();
             if (endMove - moves <= 1) {
                 stage = ALLMOVES;
                 goto top;
             }
-            stage = MAIN_REMAINDER;
+            if (size_t(endMove - moves) > InsertionSortLimit) {
+                firstPicked = curMove;
+                stage       = MAIN_PICK2;
+            }
+            else {
+                stage = MAIN_REMAINDER;
+            }
             if (Pos move = pickNextMove<Next>(curMove + 1, []() { return true; }))
                 return move;
             goto top;
@@ -652,9 +926,22 @@ top:
         stage = ALLMOVES;
         goto top;
 
+    case MAIN_PICK2:
+        curMove = pickBestExcluding(moves, endMove, firstPicked);
+        stage   = MAIN_REMAINDER_2;
+        if (Pos move = pickNextMove<Next>(curMove + 1, []() { return true; }))
+            return move;
+        goto top;
+
     case MAIN_REMAINDER:
         fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
         curMove = moves + 1;
+        stage   = ALLMOVES;
+        goto top;
+
+    case MAIN_REMAINDER_2:
+        fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
+        curMove = moves + 2;
         stage   = ALLMOVES;
         goto top;
 
@@ -712,11 +999,20 @@ top:
                                                                     RANGE_SQUARE2_LINE4.size());
         }
 
-        scoreAllMoves<CLASSICAL_ONLY>();
-        fastPartialSort(curMove, endMove, 0, ScoredMove::ScoreComparator {});
+        // PERF-05: ~75% of QVCF lists have 0 or 1 move; no QVCF caller reads curMoveScore().
+        // Under POLICY_TRAINING, keep scoring singletons when an active trace session exists.
+        if (endMove - curMove > 1
 #ifdef POLICY_TRAINING
-        capturePolicyTraceOrder();
+            || (endMove != curMove && board.thisThread()
+                && board.thisThread()->engine.policyTraceSession())
 #endif
+        ) {
+            scoreAllMoves<CLASSICAL_ONLY>();
+            fastPartialSort(curMove, endMove, 0, ScoredMove::ScoreComparator {});
+#ifdef POLICY_TRAINING
+            capturePolicyTraceOrder();
+#endif
+        }
 
         stage = ALLMOVES;
         [[fallthrough]];

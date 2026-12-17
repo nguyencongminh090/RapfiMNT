@@ -192,6 +192,18 @@ class ClassicalPolicyScorer
 public:
     ClassicalPolicyScorer(Rule rule, const Board &board);
 
+    bool policyCrossActive() const { return policyCrossActive_; }
+
+    int baseScoreUnclamped(PatternCode pcodeBlack, PatternCode pcodeWhite) const
+    {
+        return numerators_.baseScore(pcodeBlack, pcodeWhite);
+    }
+
+    const Score (&policyCrossTable() const)[PATTERN4_NB][PATTERN4_NB]
+    {
+        return POLICY_CROSS[tableIndex(rule_, self_)][context_];
+    }
+
     Score score(PatternCode pcodeBlack,
                 PatternCode pcodeWhite,
                 Pattern4    selfPattern,

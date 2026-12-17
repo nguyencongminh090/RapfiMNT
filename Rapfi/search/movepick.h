@@ -25,6 +25,10 @@
     #include "../tuning/policytrace.h"
 #endif
 
+namespace Evaluation {
+class Evaluator;
+}
+
 namespace Search {
 
 /// MovePicker class is used to pick one legal move at a time from the current
@@ -87,6 +91,7 @@ private:
     template <ScoreType T>
     auto orderingScorer(Color self, bool trace);
     ScoredMove *generateClassicalMain();
+    ScoredMove *generateEvaluatorMain(Evaluation::Evaluator *evaluator);
     template <ScoreType T>
     void scoreAllMoves();
     /// Score all generated moves and partial-sort them best-first: by policy when
@@ -118,7 +123,8 @@ private:
     // BUG: stored but not yet applied - scoreAllMoves() calls applySoftmax() at the
     // default temperature 1.0. Keep the plumbing; wiring it is a pending (SPRT-gated) fix.
     float             normalizedPolicyTemp;
-    const ScoredMove *lastMove = nullptr;
+    const ScoredMove *lastMove    = nullptr;
+    ScoredMove       *firstPicked = nullptr;
     ScoredMove       *curMove, *endMove;
     ScoredMove  moves[MAX_MOVES];
 #ifdef POLICY_TRAINING

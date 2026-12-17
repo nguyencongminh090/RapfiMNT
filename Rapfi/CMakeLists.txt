@@ -748,6 +748,7 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
         tests/mcts_nodetable_tests.cpp
         tests/mcts_reclaim_tests.cpp
         tests/gomocup_tests.cpp
+        tests/ab_hotpath_tests.cpp
     )
 
     add_executable(rapfi_tests ${TEST_ENGINE_SOURCES} ${TEST_DRIVER_SOURCES} ${HEADERS})
