@@ -44,3 +44,16 @@ The first three entries were added on 2026-12-22 from the todo files; the dates 
 - **Corrected fix:** the pass is a test, not an edge (option G).
 - **Earlier check:** reproduce with the memory and time of the report, and watch the node rate for the
   jump that marks a full graph. SEARCH-15 had shown the same mechanism one day earlier.
+
+## 2026-12-22 — `evaluatePolicy` slow because of the horizontal sum (EVAL-05)
+
+- **Symptom:** `perf annotate` puts 48.5 % of `evaluatePolicy` on the `reduceadd` instructions.
+- **First cause recorded (2026-12-17 audit):** a serial dependency stall of about 28 cycles per cell, to be
+  removed by summing four cells in parallel.
+- **Real cause:** port 0 throughput. Out-of-order execution already overlaps the sums of neighbouring
+  cells; the samples pile up on the instructions that wait for the multiply-adds. The parallel sum alone
+  gained 41 -> 38 cycles per cell.
+- **Corrected fix:** fewer port 0 operations: one relu per row and `vpdpwssd` with an embedded broadcast
+  (41 -> 23). Intrinsics are not enough, clang splits them again; read the disassembly.
+- **Earlier check:** time the kernel alone with port counters (`uops_dispatched.port_0`) before writing
+  the plan. A stall percentage shows where instructions wait, not what they wait for.

@@ -1668,6 +1668,24 @@ namespace detail {
         static FORCE_INLINE R max(R a, R b) { return _mm512_max_ps(a, b); }
         static FORCE_INLINE R fmadd(R a, R b, R c) { return _mm512_fmadd_ps(a, b, c); }
         static FORCE_INLINE T reduceadd(R a) { return _mm512_reduce_add_ps(a); }
+
+        /// Horizontal sum [f32x16] of 4 groups into one [f32x4]. Float addition is not
+        /// associative: this pairs the lanes exactly as reduceadd() does (halves, quarters,
+        /// then lanes 0+2 and 1+3), so each result is bit-identical to reduceadd() of its group.
+        static FORCE_INLINE __m128 hsum4(R sum0, R sum1, R sum2, R sum3)
+        {
+            R sum01 = add(_mm512_shuffle_f32x4(sum0, sum1, 0x44),
+                          _mm512_shuffle_f32x4(sum0, sum1, 0xEE));
+            R sum23 = add(_mm512_shuffle_f32x4(sum2, sum3, 0x44),
+                          _mm512_shuffle_f32x4(sum2, sum3, 0xEE));
+            R sum   = add(_mm512_shuffle_f32x4(sum01, sum23, 0x88),
+                        _mm512_shuffle_f32x4(sum01, sum23, 0xDD));
+            sum     = add(sum, _mm512_permute_ps(sum, 0x4E));
+            sum     = add(sum, _mm512_movehdup_ps(sum));
+            const auto firstOfEachLane =
+                _mm512_set_epi32(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 8, 4, 0);
+            return _mm512_castps512_ps128(_mm512_permutexvar_ps(firstOfEachLane, sum));
+        }
     };
 #endif
 

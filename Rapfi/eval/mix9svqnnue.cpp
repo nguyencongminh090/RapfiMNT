@@ -386,6 +386,165 @@ void reorderVQCodebook(int16_t (*rows)[65536][FeatureDim], uint16_t (*indices)[S
     }
 }
 
+/// EVAL-05: a policy cell to evaluate: its index in the policy buffer and its row in mapConv.
+struct PolicyCell
+{
+    uint16_t inner;
+    uint16_t outer;
+};
+
+/// List the cells whose compute flag is set, in board order. outerIndexTable maps the padded
+/// (boardSize + 2)^2 board to mapConv rows. cells must hold MAX_MOVES + 16 entries, because the
+/// AVX-512 path writes whole vectors.
+int listPolicyCells(PolicyCell         *cells,
+                    const PolicyBuffer &policyBuffer,
+                    const uint16_t     *outerIndexTable,
+                    int                 boardSize)
+{
+    const int outerBoardSize = boardSize + 2;
+    int       count          = 0;
+#ifdef USE_AVX512
+    static_assert(sizeof(PolicyCell) == 4);
+    alignas(64) uint8_t flags[MAX_MOVES + 16];
+    for (int i = 0; i < boardSize * boardSize; ++i)
+        flags[i] = policyBuffer.getComputeFlag(i);
+
+    const __m512i lanes = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    for (int y = 0; y < boardSize; ++y) {
+        const int       innerRow = y * boardSize;
+        const uint16_t *outerRow = outerIndexTable + (y + 1) * outerBoardSize + 1;
+        for (int x = 0; x < boardSize; x += 16) {
+            const auto      inRow = __mmask16((1u << std::min(16, boardSize - x)) - 1);
+            const __m128i   flag  = _mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(flags + innerRow + x));
+            const __mmask16 mask  = _mm512_mask_cmpneq_epi32_mask(inRow,
+                                                                 _mm512_cvtepu8_epi32(flag),
+                                                                 _mm512_setzero_si512());
+            const __m512i   inner = _mm512_add_epi32(lanes, _mm512_set1_epi32(innerRow + x));
+            const __m512i   outer = _mm512_cvtepu16_epi32(
+                _mm512_castsi512_si256(_mm512_maskz_loadu_epi16(inRow, outerRow + x)));
+            const __m512i   cell  = _mm512_or_si512(inner, _mm512_slli_epi32(outer, 16));
+            _mm512_storeu_si512(cells + count, _mm512_maskz_compress_epi32(mask, cell));
+            count += popcount(uint64_t(mask));
+        }
+    }
+#else
+    for (int y = 0, innerIdx = 0, outerIdx = outerBoardSize + 1; y < boardSize;
+         y++, outerIdx += 2) {
+        for (int x = 0; x < boardSize; x++, innerIdx++, outerIdx++) {
+            cells[count] = {uint16_t(innerIdx), outerIndexTable[outerIdx]};
+            count += policyBuffer.getComputeFlag(innerIdx);
+        }
+    }
+#endif
+    return count;
+}
+
+#ifdef USE_AVX512
+/// acc[i32x16] += dot2(weight[i16x32], pair), with the int16 pair broadcast to every lane.
+/// Clang rewrites the equivalent intrinsics into a register shuffle plus vpmaddwd and vpaddd and
+/// spills the weights to make room, about twice the cycles, hence the explicit instruction.
+static FORCE_INLINE void dot2BroadcastAccum(__m512i &acc, __m512i weight, const int32_t &pair)
+{
+    #if defined(__GNUC__) || defined(__clang__)
+        #ifdef USE_VNNI
+    __asm__("vpdpwssd %2%{1to16%}, %1, %0" : "+v"(acc) : "v"(weight), "m"(pair));
+        #else
+    __m512i in;
+    __asm__("vpbroadcastd %1, %0" : "=v"(in) : "m"(pair));
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(in, weight));
+        #endif
+    #else
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_set1_epi32(pair), weight));
+    #endif
+}
+#endif
+
+/// Apply the dynamic pointwise convolution, relu and output layer to each listed cell.
+/// outputWeight only needs 16-byte alignment (a quirk of the weight layout).
+void evaluatePolicyCells(float                                    *policy,
+                         const PolicyCell                         *cells,
+                         int                                       count,
+                         const std::array<int16_t, FeatDWConvDim> *mapConv,
+                         const int16_t                            *pwconvWeight,
+                         const int32_t                            *pwconvBias,
+                         const float                              *outputWeight,
+                         float                                     outputBias)
+{
+    static_assert(PolicyDim <= FeatDWConvDim,
+                  "Assume PolicyDim <= FeatDWConvDim in evaluatePolicyCells()!");
+#ifdef USE_AVX512
+    // The whole dynamic weight fits in 16 registers and stays there for all cells. Four cells at
+    // a time hide the latency of the accumulation and share one horizontal sum.
+    constexpr int Group    = 4;
+    constexpr int NumPairs = PolicyDim / 2;
+    static_assert(NumPairs == 16 && PolicyPWConvDim == 16 && FeatDWConvDim == 32);
+
+    __m512i weights[NumPairs];
+    for (int i = 0; i < NumPairs; ++i)
+        weights[i] = I16LS::load(pwconvWeight + i * 32);
+    const auto bias    = I32LS::load(pwconvBias);
+    const auto outW    = _mm512_loadu_ps(outputWeight);
+    const auto outBias = _mm_set1_ps(outputBias);
+
+    for (int first = 0; first < count; first += Group) {
+        const int size = std::min(Group, count - first);
+
+        alignas(64) int32_t pairs[Group][NumPairs];
+        __m512i             acc[Group];
+        for (int g = 0; g < Group; ++g) {
+            // A short last group repeats its first cell; the extra results are not stored.
+            const auto &row = mapConv[cells[first + (g < size ? g : 0)].outer];
+            I32LS::store(pairs[g], I16Op::max(I16LS::load(row.data()), I16Op::setzero()));
+            acc[g] = bias;
+        }
+        // Unrolled so that each weight keeps its own register
+#if defined(__clang__)
+    #pragma clang loop unroll(full)
+#elif defined(__GNUC__)
+    #pragma GCC unroll 16
+#endif
+        for (int i = 0; i < NumPairs; ++i)
+            for (int g = 0; g < Group; ++g)
+                dot2BroadcastAccum(acc[g], weights[i], pairs[g][i]);
+
+        __m512 out[Group];
+        for (int g = 0; g < Group; ++g)
+            out[g] = F32Op::fmadd(_mm512_cvtepi32_ps(I32Op::max(acc[g], I32Op::setzero())),
+                                  outW,
+                                  F32Op::setzero());
+        alignas(16) float result[Group];
+        _mm_store_ps(result, _mm_add_ps(F32Op::hsum4(out[0], out[1], out[2], out[3]), outBias));
+        for (int g = 0; g < size; ++g)
+            policy[cells[first + g].inner] = result[g];
+    }
+#else
+    // We can only use alignment 16 here due to a bug in the weight layout:
+    // policy_output_weight is only aligned to a 16-byte boundary.
+    using F32LSAlign16 = simd::detail::VecLoadStore<float, 16, IT>;
+    for (int c = 0; c < count; ++c) {
+        // Compute dynamic point-wise policy conv
+        alignas(Alignment) int32_t features[PolicyPWConvDim];
+        simd::linear<PolicyPWConvDim, PolicyDim, false, true, true>(features,
+                                                                    mapConv[cells[c].outer].data(),
+                                                                    pwconvWeight,
+                                                                    pwconvBias);
+
+        // Apply relu, convert to float and accumulate all channels of pwconv feature
+        typedef Batch<PolicyPWConvDim, float> PWConvB;
+        auto                                  policyAccum = F32Op::setzero();
+        for (int i = 0; i < PWConvB::NumBatch; i++) {
+            auto featI32 = I32LS::load(features + i * PWConvB::RegWidth);
+            featI32      = I32Op::max(featI32, I32Op::setzero());
+            auto featF32 = Convert<int32_t, float>::convert1(featI32);
+            auto outputW = F32LSAlign16::load(outputWeight + i * PWConvB::RegWidth);
+            policyAccum  = F32Op::fmadd(featF32, outputW, policyAccum);
+        }
+        policy[cells[c].inner] = F32Op::reduceadd(policyAccum) + outputBias;
+    }
+#endif
+}
+
 }  // namespace Evaluation::mix9svq
 
 namespace {
@@ -480,10 +639,6 @@ struct MixWeightLoader : WeightLoader<Weight<Mapping>>
 
 template <class Mapping>
 Evaluation::WeightRegistry<StandardHeaderLoader<MixWeightLoader<Mapping>>> WeightReg;
-
-// We can only use alignment 16 here due to a bug in the weight layout:
-// policy_output_weight is only aligned to a 16-byte boundary.
-using F32LSAlign16 = simd::detail::VecLoadStore<float, 16, IT>;
 
 template <int OutSize, int InSize>
 inline void
@@ -1014,6 +1169,16 @@ void Accumulator::evaluatePolicy(const Head &head, PolicyBuffer &policyBuffer)
     const auto &valueSum = valueSumTable[currentVersion];
     const auto &bucket   = head.buckets[getBucketIndex()];
 
+    // List the cells to compute together with their mapConv row in the current version
+    PolicyCell cells[MAX_MOVES + 16];
+    const int  count = listPolicyCells(
+        cells,
+        policyBuffer,
+        versionOuterIndexTable + currentVersion * outerBoardSize * outerBoardSize,
+        boardSize);
+    if (count == 0)
+        return;
+
     alignas(Alignment) int8_t layer0[FeatureDim];
     simd::crelu<FeatureDim, 256, true, Alignment, IT, true>(layer0, valueSum.global.data());
 
@@ -1045,41 +1210,14 @@ void Accumulator::evaluatePolicy(const Head &head, PolicyBuffer &policyBuffer)
         }
     }
 
-    const int outerVersionIdxBase = currentVersion * outerBoardSize * outerBoardSize;
-    for (int y = 0, innerIdx = 0, outerIdx = outerBoardSize + 1; y < boardSize;
-         y++, outerIdx += 2) {
-        for (int x = 0; x < boardSize; x++, innerIdx++, outerIdx++) {
-            if (!policyBuffer.getComputeFlag(innerIdx))
-                continue;
-
-            // Get mapConv index of current version at this point
-            int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
-
-            // Compute dynamic point-wise policy conv
-            static_assert(PolicyDim <= FeatDWConvDim,
-                          "Assume PolicyDim <= FeatDWConvDim in evaluatePolicy()!");
-            alignas(Alignment) int32_t policyLayer1i32[PolicyPWConvDim];
-            simd::linear<PolicyPWConvDim, PolicyDim, false, true, true>(policyLayer1i32,
-                                                                        mapConv[mapConvIdx].data(),
-                                                                        pwconvWeighti16,
-                                                                        pwconvBiasi32);
-
-            // Apply relu, convert to float and accumulate all channels of pwconv feature
-            typedef Batch<PolicyPWConvDim, float> PWConvB;
-            auto                                  policyAccum = F32Op::setzero();
-            for (int i = 0; i < PWConvB::NumBatch; i++) {
-                auto featI32 = I32LS::load(policyLayer1i32 + i * PWConvB::RegWidth);
-                featI32      = I32Op::max(featI32, I32Op::setzero());
-                auto featF32 = Convert<int32_t, float>::convert1(featI32);
-                auto outputW =
-                    F32LSAlign16::load(bucket.policy_output_weight + i * PWConvB::RegWidth);
-                policyAccum  = F32Op::fmadd(featF32, outputW, policyAccum);
-            }
-
-            float policy           = F32Op::reduceadd(policyAccum) + bucket.policy_output_bias;
-            policyBuffer(innerIdx) = policy;
-        }
-    }
+    evaluatePolicyCells(&policyBuffer(0),
+                        cells,
+                        count,
+                        mapConv,
+                        pwconvWeighti16,
+                        pwconvBiasi32,
+                        bucket.policy_output_weight,
+                        bucket.policy_output_bias);
 }
 
 template <class Mapping>

@@ -200,3 +200,13 @@ Both `PERF-05` and `PERF-06` are complete, 100% bit-identical (`17621937 / 8c1f7
 - **`mix9svq` MCTS 4T (600K Std):** `17.770G → 17.385G` cycles (**-2.16%**), **-2.26% insns**.
 - **Load-time overhead:** **+1 ms** single weight (`10 → 11 ms`), **+2 ms** Renju dual (`19 → 21 ms`), zero 8 MiB RSS spike.
 - **Audit updates from implementation:** (1) Benchmark-gated Slice 3 (10-bit bit-plane split-packed `PackedBlock4`, 10.0 MiB, 3-insn AVX-512 `k`-mask unpack) regressed **+4.27%..+4.89% cycles** (+7.3%..+8.3% insns) on all 4 workloads because Slice 1+2 already dropped `LLC-load-misses` to `1.12M` (~0.3% of cycles), and was closed as unneeded; (2) Decoupled `w.mapping.indices` prefetch in `updateLines` (`s2c`) cut LLCm by -47% but added +2.04..+2.48% insns and regressed +1.24..+2.02% cycles; (3) Full 397K-shape mixture prior (`s1b`) hurt +0.22..+2.72% cycles and +14–28 ms load time vs the compact 0/1/2-stone + center 3-stone hot-only reorder (`s1`); (4) Keeping `feature_dwconv_weight[0..8]` in `zmm0..zmm8` + `RESTRICT` local pointers eliminated 369 reloads/move for -2.00% AB / -1.64..-2.22% MCTS 1T cycles. Next roadmap item: `EVAL-05`.
+
+---
+
+## 12. Progress Addendum — 2026-12-22 (`EVAL-05` completed)
+
+`EVAL-05` is complete and identical on all 10 cases of `scripts/engine_bench.py verify`. Tables and per-slice decisions: [`docs/todo/EVAL-05-mix9svq-policy-batch-nnz-softmax.md`](../todo/EVAL-05-mix9svq-policy-batch-nnz-softmax.md).
+
+- **Cycles vs post-EVAL-02 (PGO+LTO, ratio of medians):** network AB **-2.90 %**, MCTS 1T Std / Free / Renju **-4.66 % / -4.28 % / -4.06 %**, classical unchanged (0.00 % instructions).
+- **Corrections to this audit:** (1) §4.1 blames 48.5 % of `evaluatePolicy` on the serial `reduceadd` chain. Batching the reduction alone gained 41 -> 38 cycles per cell; the limit was port 0 and the instruction selection, and `vpdpwssd` with an embedded broadcast gives 41 -> 23. (2) The `policy_l1` zero-chunk rate is 9 to 11 %, and 20 to 30 % after a static channel sort, not 18.1 % -> 45.6 %; skipping showed no gain and was rejected. (3) `applySoftmax` can be vectorised bit-identically; a faster approximate version showed no further gain.
+- **For `EVAL-04`:** check any figure derived from `perf annotate` stall percentages or from assumed sparsity with an isolated kernel and measured activations before building on it. Next roadmap item: `EVAL-04`.
