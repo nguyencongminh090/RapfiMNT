@@ -57,3 +57,16 @@ The first three entries were added on 2026-12-22 from the todo files; the dates 
   (41 -> 23). Intrinsics are not enough, clang splits them again; read the disassembly.
 - **Earlier check:** time the kernel alone with port counters (`uops_dispatched.port_0`) before writing
   the plan. A stall percentage shows where instructions wait, not what they wait for.
+
+## 2026-12-22 — AVX-512 `starBlock` slow because of spills and permutes (EVAL-04)
+
+- **Symptom:** the `starBlock` calls are 13 % of network AB cycles.
+- **First cause recorded (2026-12-17 audit):** the unfused AVX-512 path spills `upi32` / `up1` / `up2` to the
+  stack and runs five `vpermd`; a fused kernel was expected to give most of 3 to 5 % of AB cycles.
+- **Real cause:** port 0 throughput. One call needs 320 `vpdpbusd zmm` and about 17 other port 0
+  operations, and 512-bit VNNI has no second port on this CPU, so 337 cycles of about 380 to 420 are the
+  multiplies. The compiled code had no spill: clang keeps the inlined `linear` + `crelu` + `dot2` in registers.
+- **Corrected fix:** none for the main cost. The fused kernel is kept for a small gain (about 1 % per call).
+  Only skipped calls remove multiplies, and the measured cache hit rates are too low to show a gain.
+- **Earlier check:** read the disassembly of the release binary before writing "spills" into a plan, and
+  count the multiplies against the port they need. This gives the floor without writing a kernel.

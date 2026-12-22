@@ -210,3 +210,13 @@ Both `PERF-05` and `PERF-06` are complete, 100% bit-identical (`17621937 / 8c1f7
 - **Cycles vs post-EVAL-02 (PGO+LTO, ratio of medians):** network AB **-2.90 %**, MCTS 1T Std / Free / Renju **-4.66 % / -4.28 % / -4.06 %**, classical unchanged (0.00 % instructions).
 - **Corrections to this audit:** (1) §4.1 blames 48.5 % of `evaluatePolicy` on the serial `reduceadd` chain. Batching the reduction alone gained 41 -> 38 cycles per cell; the limit was port 0 and the instruction selection, and `vpdpwssd` with an embedded broadcast gives 41 -> 23. (2) The `policy_l1` zero-chunk rate is 9 to 11 %, and 20 to 30 % after a static channel sort, not 18.1 % -> 45.6 %; skipping showed no gain and was rejected. (3) `applySoftmax` can be vectorised bit-identically; a faster approximate version showed no further gain.
 - **For `EVAL-04`:** check any figure derived from `perf annotate` stall percentages or from assumed sparsity with an isolated kernel and measured activations before building on it. Next roadmap item: `EVAL-04`.
+
+---
+
+## 13. Progress Addendum — 2026-12-22 (`EVAL-04` completed)
+
+`EVAL-04` is complete and identical on all 10 cases of `scripts/engine_bench.py verify`. Tables, all sessions and per-slice decisions: [`docs/todo/EVAL-04-mix9svq-starblock-avx512-and-caching.md`](../todo/EVAL-04-mix9svq-starblock-avx512-and-caching.md).
+
+- **Cycles (PGO+LTO):** no gain shown at engine level. Network AB -0.48 % (-1.38 to +1.34), MCTS 1T -0.46 % (-1.17 to +0.57), while the untouched classical control read -0.89 %. The fused kernel alone is about 1 to 1.5 % faster per call, 0.1 to 0.2 % of AB.
+- **Corrections to this audit:** (1) §4.1: the unfused AVX-512 `starBlock` has no stack spills. It is bound by port 0: 337 port 0 operations in about 380 to 420 cycles, and fusing removes none of the multiplies. (2) §5.2: exact zero rates of `up1` rows are 35 to 52 % on AB, but they are scattered; a row-by-row sparse `up2` is 1.7 to 2 times slower than the dense kernel. Zero chunks of `value_l1..3` are 5.5 / 8.0 / 14.7 %. (3) §5.3: a quad cache would hit 0.4 to 0.8 % on AB and never on MCTS, and 0.23 % of quadrants are clean. The group cache gains 2.9 points at 2 ways and 5.1 at 4 ways on AB, under 1.5 on MCTS; neither showed a speedup.
+- **For `EVAL-03`:** the value head stays at about 15 % of network AB cycles. A build-wide PGO layout change moves untouched code by up to 0.9 %, so an effect below about 1 % needs the control read next to it. Next roadmap item: `EVAL-03`.

@@ -52,7 +52,8 @@ template <int OutSize, int InSize>
 struct StarBlockWeight
 {
     // Each tile owns all its input packets so the inner loop streams consecutive weights.
-    static constexpr int UpTile = 32;
+    // One tile fills four int32 registers.
+    static constexpr int UpTile = IT == simd::AVX512 ? 64 : 32;
 
     FCWeight<OutSize * 2, InSize> value_corner_up1;
     FCWeight<OutSize * 2, InSize> value_corner_up2;
@@ -601,16 +602,18 @@ struct MixWeightLoader : WeightLoader<Weight<Mapping>>
     template <int OutSize, int InSize>
     void preprocess(StarBlockWeight<OutSize, InSize> &b)
     {
-        if constexpr (IT == simd::AVX2) {
-            constexpr int Tile = StarBlockWeight<OutSize, InSize>::UpTile;
-            static_assert(OutSize * 2 % Tile == 0);
+        if constexpr (IT == simd::AVX2 || IT == simd::AVX512) {
+            constexpr int Tile     = StarBlockWeight<OutSize, InSize>::UpTile;
+            constexpr int RegWidth = Batch<Tile, int32_t>::RegWidth;
+            static_assert(OutSize * 2 % Tile == 0 && Tile == 4 * RegWidth);
             auto prepare = [&](FCWeight<OutSize * 2, InSize> &up) {
                 for (int row = 0; row < OutSize * 2; row += Tile) {
                     FCWeight<Tile, InSize> block;
                     for (int r = 0; r < Tile; ++r) {
-                        // AVX2 signed packs operate within each 128-bit lane. Place the four
-                        // low dwords of each accumulator first in the final packed byte vector.
-                        const int source = row + (r % 8 / 4) * 16 + (r / 8) * 4 + r % 4;
+                        // Signed packs operate within each 128-bit lane. Place the dwords of one
+                        // lane of all four accumulators next to each other in the packed bytes.
+                        const int lane   = r % RegWidth / 4;
+                        const int source = row + lane * 16 + (r / RegWidth) * 4 + r % 4;
                         std::memcpy(block.weight + r * InSize, up.weight + source * InSize, InSize);
                         block.bias[r] = up.bias[source];
                     }
@@ -642,10 +645,12 @@ Evaluation::WeightRegistry<StandardHeaderLoader<MixWeightLoader<Mapping>>> Weigh
 
 template <int OutSize, int InSize>
 inline void
-starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<OutSize, InSize> &w)
+starBlockImpl(int8_t                                  output[OutSize],
+              const int8_t                            input[InSize],
+              const StarBlockWeight<OutSize, InSize> &w)
 {
     alignas(Alignment) int8_t dotsum[OutSize];
-    if constexpr (IT == simd::AVX2) {
+    if constexpr (IT == simd::AVX2 || IT == simd::AVX512) {
         constexpr int Tile = StarBlockWeight<OutSize, InSize>::UpTile;
         using B            = Batch<Tile, int32_t>;
         using Pack32       = simd::detail::VecPack<int32_t, int16_t, IT>;
@@ -797,6 +802,21 @@ starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<Ou
 }  // namespace
 
 namespace Evaluation::mix9svq {
+
+/// Bring the raw weights of a star block into the layout starBlock() reads.
+void preprocessStarBlock(StarBlockWeight<ValueDim, FeatureDim> &weights)
+{
+    MixWeightLoader<VQMapping>().preprocess(weights);
+}
+
+/// One region of the value head: output = relu(down(relu(up1(input)) . up2(input))).
+/// Every input byte must be in [0, 127].
+void starBlock(int8_t                                       output[ValueDim],
+               const int8_t                                 input[FeatureDim],
+               const StarBlockWeight<ValueDim, FeatureDim> &weights)
+{
+    starBlockImpl<ValueDim, FeatureDim>(output, input, weights);
+}
 
 template <class Mapping>
 void Accumulator::clear(const Weight<Mapping> &w)
@@ -1086,7 +1106,7 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
             return;
 
         std::memcpy(previous, input, sizeof(input));
-        starBlock<ValueDim, FeatureDim>(groupOutput[y][x], input, weights);
+        starBlock(groupOutput[y][x], input, weights);
     };
     evaluateGroup(0, 0, bucket.value_corner);
     evaluateGroup(0, 2, bucket.value_corner);
@@ -1125,18 +1145,10 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
     }
 
     // quadrant linear layer
-    starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 0 * ValueDim,
-                                  group2[0][0],
-                                  bucket.value_quad);
-    starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 1 * ValueDim,
-                                  group2[0][1],
-                                  bucket.value_quad);
-    starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 2 * ValueDim,
-                                  group2[1][0],
-                                  bucket.value_quad);
-    starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 3 * ValueDim,
-                                  group2[1][1],
-                                  bucket.value_quad);
+    starBlock(layer0 + FeatureDim + 0 * ValueDim, group2[0][0], bucket.value_quad);
+    starBlock(layer0 + FeatureDim + 1 * ValueDim, group2[0][1], bucket.value_quad);
+    starBlock(layer0 + FeatureDim + 2 * ValueDim, group2[1][0], bucket.value_quad);
+    starBlock(layer0 + FeatureDim + 3 * ValueDim, group2[1][1], bucket.value_quad);
 
     // linear 1
     alignas(Alignment) int32_t layer1i32[ValueDim];

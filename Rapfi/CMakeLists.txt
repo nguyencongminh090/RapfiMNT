@@ -753,6 +753,7 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
         tests/mem_alignment_tests.cpp
         tests/mix9svq_vq_tests.cpp
         tests/mix9svq_policy_tests.cpp
+        tests/mix9svq_value_tests.cpp
     )
 
     add_executable(rapfi_tests ${TEST_ENGINE_SOURCES} ${TEST_DRIVER_SOURCES} ${HEADERS})
