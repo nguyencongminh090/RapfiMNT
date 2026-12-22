@@ -10,8 +10,9 @@ Detail for [`../../CLAUDE.md`](../../CLAUDE.md). Read an index first; open only 
 | `docs/instruction/<CODE>-<slug>.md` | Approach, pitfalls, "do not touch" boundaries, verification before done. |
 | `docs/design/<CODE>-<slug>.md` | Class-A design doc with the derived-state audit. |
 | `docs/rules/<CODE>-<slug>.md` | Rule or command-surface spec with worked examples used as position tests. |
-| `docs/fix-log.md` | Append-only root-cause log (wrong-layer fixes only). |
+| `docs/fix-log.md` | Append-only log of first fixes and recorded causes that proved wrong. Read before diagnosing. |
 | `docs/audit/<date>-<slug>.md` | Decisions that are not bugs (tooling, measurement method, rejected options). Create on first use. |
+| `docs/notes/<date>-<slug>.md` | Measurement and event notes (benchmarks, upstream syncs). |
 
 ## Rules
 
@@ -28,6 +29,12 @@ Detail for [`../../CLAUDE.md`](../../CLAUDE.md). Read an index first; open only 
 - **New rule feature** (an addition to the game's rules): discuss under `features/<slug>/`
   (`user_story.md`, `diagram/`, `planning.md`), resolve open questions with the user, then formalise
   into todo + instruction before code.
-- **Fix-log entry** is required when a first fix touched the layer where the symptom was visible and
-  the bug came back from the layer that produces the value. Entry format: date, symptom, first
-  (wrong-layer) fix, producing layer, corrected fix, the check that would have caught it earlier.
+- **Fix-log entry** is required when a fix landed and the symptom stayed or came back, or when a
+  cause written in a tracking file was later refuted. This includes wrong-layer fixes, fixes that
+  measured worse, and causes that turned out to be the test setup. Entry format: date, symptom, first
+  fix or cause, real cause, corrected fix, the check that would have caught it earlier.
+- **Lessons go where they are read.** A lesson that applies to the next task (a harness trap, a code
+  invariant) goes into `docs/process/` or a comment at the code, not only into the todo file of the
+  finished item.
+- **Branch, merge and push state comes from git**, not from a tracking file or a memory note
+  (`git branch --contains <hash>`, `git log origin/main..main`). Write the commit hash only.

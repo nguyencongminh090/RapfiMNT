@@ -46,16 +46,23 @@ safe; they are not paperwork, and none of them scales with the size of the chang
    `docs/todo/<CODE>-*.md` *before* the code is written, for every class. This is the one piece of
    up-front specification the model kept, because writing it afterwards reliably produces tests
    that describe whatever the code happens to do.
-3. **Regression check.** `bench` bit-identical when the feature is not active, or an explicit,
-   recorded reason why the change is expected to move it. Record this project's own baseline
-   (`rapfi bench` node count + hash) here the first time it is measured. A class-B change that
-   *should* move it needs a measurement, not an opinion.
-
-   Baseline (gcc 15.2.0, Release, AVX512+VNNI, `echo BENCH | ./pbrain-rapfi`, first measured
-   2026-11-03, after syncing upstream 0.44.1): **Search Bench Nodes `17621937`, Hash `8c1f72e5`.**
-   (Previous baseline `16733809` / `4621a98a`, 2026-09-09, applies to older todo records.)
+3. **Regression check.** Search output bit-identical when the feature is not active, or an explicit,
+   recorded reason why the change is expected to move it. Run every check that covers the changed
+   code ([measurement.md](measurement.md) section 1): `BENCH` alone does not cover MCTS or VCN. A
+   class-B change that *should* move the output needs a measurement, not an opinion.
 4. **Tests actually evaluated.** Confirm the test binary was built with asserts live — see
    "Verification without a UI".
+
+### Regression baselines
+
+| Check | Nodes / Hash | Valid since |
+|---|---|---|
+| Built-in `BENCH` (classical alpha-beta) | `17621937 / 8c1f72e5` | 2026-11-03, upstream 0.44.1 |
+| Network `BENCH` (`build/yixin-net/config.toml`, mix9svq alpha-beta) | `4587838 / 4447fd06` | 2026-11-04 |
+| MCTS and VCN goldens | no fixed value: compare against a base binary | |
+
+Both values are the same on gcc and clang, AVX512+VNNI. Older todo records use the built-in value
+`16733809 / 4621a98a` (2026-09-09).
 
 ## Why the model changed
 

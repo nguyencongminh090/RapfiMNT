@@ -23,14 +23,16 @@ Code, identifiers, commit messages and docs stay in English; only the conversati
   the exact sources and compiler, so re-run after any source change. Never hand-build a release in
   `build/` with the default compiler. Plain `ninja` in that directory is only for quick compile checks.
 - Unit tests: configure with `-DBUILD_TESTS=ON`; target `rapfi_tests` (sources in `tests/`:
-  `generateRootMoves`, `analyzeMoves`, `simd_linear`, `vcn`, `movesort`, `razor`, `bestthread`, `ab_hotpath`, plus MCTS/protocol suites), run via `ctest` or `./rapfi_tests`.
+  see `TEST_DRIVER_SOURCES` in `CMakeLists.txt` for the list), run via `ctest` or `./rapfi_tests`.
   `-UNDEBUG` is forced on this target so asserts are live; never do that to the `rapfi` target.
-  A new test file must be added to `TEST_DRIVER_SOURCES` in `CMakeLists.txt`.
+  A new test file must be added to `TEST_DRIVER_SOURCES`.
 - `FORCE_ASSERTION=ON` keeps asserts in the engine for debug runs; not for benchmarking.
-- Regression: `echo BENCH | ./pbrain-rapfi` (gcc 15.2.0, Release, AVX512+VNNI) must stay **Nodes
-  `17621937`, Hash `8c1f72e5`** (built-in config, upstream 0.44.1, unchanged by the 2026-12-14 sync of upstream `test` b8455f7; was `16733809` / `4621a98a`
-  before the 2026-11-03 upstream sync) unless the change is meant to move it, in which case record why and
-  the new value in the todo file. VCN scripts: `tests/vcn_{measure,selfplay,sweep}.sh`.
+- Regression: `scripts/engine_bench.py verify <base-bin> <new-bin>` must report `identical`: built-in
+  `BENCH` **`17621937 / 8c1f72e5`**, network `BENCH` **`4587838 / 4447fd06`**, and the MCTS goldens
+  (**`BENCH` runs alpha-beta only**). If the change is meant to move one, record why and the new value.
+  VCN scripts: `tests/vcn_{measure,selfplay,sweep}.sh`.
+- Before any benchmark, golden comparison or self-play, read
+  [`docs/process/measurement.md`](docs/process/measurement.md).
 - Index: `.codegraph/` is a local CodeGraph index; use `codegraph_explore` before grep/Read; do not commit it.
 
 ## Hard rules
@@ -46,7 +48,8 @@ Code, identifiers, commit messages and docs stay in English; only the conversati
    [`docs/process/unit-tests.md`](docs/process/unit-tests.md).
 4. **Root cause, not symptom**: fix at the layer that produces the wrong value (e.g. bitkey
    encoding in `game/pattern.h`, not `movepick.cpp` ordering). A recurring symptom means the root
-   cause is not found yet. A wrong-layer first fix gets a `docs/fix-log.md` entry.
+   cause is not found yet. A first fix or a recorded cause that proves wrong gets a
+   `docs/fix-log.md` entry; read that log before you diagnose.
 5. **Don't implement work you were not asked to do now.** Record a mid-conversation requirement as
    `TODO.md` + `docs/todo/` (+ `instruction.md` + `docs/instruction/`); implement only on "do this
    now" / "implement this".
@@ -59,17 +62,23 @@ Code, identifiers, commit messages and docs stay in English; only the conversati
    regression (bitkey/pattern bugs are invisible to casual play).
 9. **Measure, don't opine** for class-B changes: decision note (what / expected / how measured) in
    the todo file, then numbers (bench, self-play, acceptance positions).
-10. **Use knowledge, not memory, for design opinions**: before recommending architecture, search/eval
-    or process options, look up the matching note with
-    `SKILLS_TREE/tools/find -k knowledge "<need>"` (delegate multi-query lookups to an Agent) and
-    name the note used; if none matches, say so.
-11. Commits: conventional style (`fix:`, `feat:`, `search:`, `docs:`, `test:`).
+10. **Use knowledge, not memory, for design opinions**: look first in this repo (`docs/audit/`,
+    `docs/notes/`, closed items in `TODO.md`), which holds the engine knowledge. Use
+    `SKILLS_TREE/tools/find -k knowledge "<need>"` for architecture and process questions; it had no
+    note on game-tree search, NNUE, SIMD or allocators in any lookup up to 2026-12-22. Name the
+    source used; if none matches, say so.
+11. Commits: conventional style (`fix:`, `feat:`, `search:`, `docs:`, `test:`), directly on `main`,
+    only when the user asks. Push only when the user asks.
+12. **Several sessions may share this working tree.** Run `git status` before you edit; leave changes
+    you did not make alone, and stage files by name.
 
 ## Where the detail lives
 
 | Topic | Location |
 |---|---|
 | Risk classes, derived-state audit, definition of done, verification | `docs/process/change-process.md` |
+| Benchmarks, goldens, self-play, harness rules | `docs/process/measurement.md` |
+| Next upstream sync (base commit, method, traps) | newest `docs/notes/*-upstream-*-sync.md` |
 | Unit test conventions | `docs/process/unit-tests.md` |
 | Tracking files, status markers, fix-log, audit, features/ | `docs/process/tracking-files.md` |
 | Doc map and current items | `docs/README.md`, `TODO.md`, `instruction.md` |
