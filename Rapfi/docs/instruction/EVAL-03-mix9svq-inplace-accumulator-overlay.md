@@ -2,7 +2,28 @@
 
 Task: `docs/todo/EVAL-03-mix9svq-inplace-accumulator-overlay.md`.
 
-## Approach (recommended order)
+## Revised approach (2026-12-24)
+
+Use the [revised decision and measurements](../todo/EVAL-03-mix9svq-inplace-accumulator-overlay.md#revised-decision-2026-12-24)
+for the implementation. Keep the version stack and constant-time undo. The journal and
+leaf overlay below lost their performance comparison.
+
+- Build per-size plans from playable line inputs. Expand those inputs to 3×3 footprints
+  and enumerate the marked outputs in group order. Clipping only the final mask of an
+  unbounded star does extra work near the edges.
+- Keep a private padded delta board for each perspective. Clear each playable slot in
+  the pool that consumes it. Every intermediate version has complete value sums, so
+  mix9svq can use the existing single-move flush for both heads.
+- The signed 10-bit bound only applies to per-move direct-channel deltas. Round each
+  depthwise product separately, add the convolution delta with int16 wrap before
+  ReLU, and widen the difference before pooling. Recheck the bounds if the network
+  format or maximum board size changes.
+- Verify every square at sizes 1 through 22, including clipped diagonals. Compare the
+  state to the scalar oracle, check both BENCH signatures, all MCTS goldens and
+  multi-threaded stress. Compare the release build against the original versioned
+  engine and the first versioned prototype.
+
+## Original experiment (superseded)
 
 1. **Do NOT modify `MixAccumulatorState` in `eval/mixcommon.h`** — `mix10nnue.cpp` inherits from it. Instead, decouple `mix9svq::Accumulator` from `MixAccumulatorState` (giving `mix9svq::Accumulator` its own private in-place state inside `eval/mix9svqnnue.cpp`) while keeping `mix9svq::MixEvaluator` implementing `Evaluation::Evaluator` (or `GroupedEvaluator`).
 2. **Precompute exact star-mask geometry:**
@@ -40,7 +61,7 @@ Task: `docs/todo/EVAL-03-mix9svq-inplace-accumulator-overlay.md`.
 - `Head` weight structs or value/policy head math (handled in `EVAL-04` and `EVAL-05`).
 - `VQMapping` reordering (handled in `EVAL-02`).
 
-## Definition of done
+## Original verification checklist
 
 1. All differential & edge-case unit tests pass with asserts live (`--check-asserts-live`), ASan clean.
 2. `mix9svq` AB `BENCH` (`4587838 / 4447fd06`), built-in `BENCH` (`17621937 / 8c1f72e5`), and MCTS 1T golden (Freestyle/Standard/Renju + VCN) are 100% bit-identical.

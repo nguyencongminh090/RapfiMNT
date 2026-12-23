@@ -70,3 +70,37 @@ The first three entries were added on 2026-12-22 from the todo files; the dates 
   Only skipped calls remove multiplies, and the measured cache hit rates are too low to show a gain.
 - **Earlier check:** read the disassembly of the release binary before writing "spills" into a plan, and
   count the multiplies against the port they need. This gives the floor without writing a kernel.
+
+## 2026-12-23 — `prepareMoveMaps` costs 14 % of network AB cycles (EVAL-03)
+
+- **Symptom:** `prepareMoveMaps` is 14.3 % of network AB and 14.8 % of MCTS 1T cycles; `poolMove` another 6-7 %.
+- **First cause recorded (2026-12-17 audit):** copy-on-write allocation into a cold 5.7 MiB arena; an in-place L1-resident state with an undo journal and a one-ply leaf overlay was expected to save 12-20 %.
+- **Real cause:** the extra pass over 169 `mapConv` rows per move (zero, then scatter, then pool reads them again), not the versioning. The arena is a bump stack, so siblings rewrite the same hot rows. In place, the undo copy-back (about 1,250 cycles per undo), the double store of a commit and the overlay commits cost as much as the removed pass: Slice 1 +4.0 %, Slice 1+2 +0.9 % (not shown) on network AB.
+- **Corrected fix (proposed, not applied):** keep the versioned rows and the free undo, and use the new kernel: scratch scatter, exact star mask, one write of the <= 145 touched rows. Measured -4.2 % network AB, -4.4 % MCTS 1T, bit-identical.
+- **Earlier check:** count the bytes written and read per move and per undo for both designs before building one, and note that the 1 KB index-table copy (`memmove` 0.61 %) is the only cost the versioning itself adds.
+
+## 2026-12-24 — Extra convolution outputs near the edge (EVAL-03)
+
+- **Symptom.** The original star mask predicted 20,569 changed outputs across all 225 stone
+  positions on a 15×15 board. An independent inverse check counted 20,329.
+- **First implementation.** Expand all 41 potential inputs by a square of radius one, then
+  clip the resulting star. The first test made the same assumption.
+- **Cause.** An input outside the board can contribute a spurious playable output. For example,
+  with a stone at (0, 2), the off-board input (3, −1) adds (4, 0). The old kernel copied
+  the parent's row and pooled a zero difference. Output parity could not detect the extra work.
+- **Correction.** Clip input lines first. Mark their 3×3 footprints, then enumerate only the
+  marked outputs in the nine playable group rectangles during plan construction.
+- **Earlier check.** Invert the relation. For every playable output, look for an on-board input
+  among its neighbors on one of the four affected lines. The test now covers all 3,795
+  possible stone positions for sizes 1 through 22 and fails on the old mask.
+
+## 2026-12-24 — Closing the accumulator experiment (EVAL-03)
+
+The versioned approach proposed on December 23 won the final comparison.
+It keeps constant-time undo, groups the exact playable outputs, and clears
+the padded board deltas while pooling the changed rows. Network AB took
+12.92% fewer cycles than `b94de52` and Standard MCTS 1T took 12.15% fewer,
+with five pairs each. The four update functions together took about 28%
+fewer cycles in the AB profiles while total L1d load misses barely moved.
+The [release measurements](todo/EVAL-03-mix9svq-inplace-accumulator-overlay.md#release-measurements)
+also compare directly with the first versioned prototype.

@@ -51,6 +51,7 @@ void runMemAlignmentTests();
 void runMix9svqVqTests();
 void runMix9svqPolicyTests();
 void runMix9svqValueTests();
+void runMix9svqAccTests();
 
 int testsRun    = 0;
 int testsPassed = 0;
@@ -94,6 +95,7 @@ int main(int argc, char *argv[])
     runMix9svqVqTests();
     runMix9svqPolicyTests();
     runMix9svqValueTests();
+    runMix9svqAccTests();
 
     std::printf("\n%d/%d tests passed\n", testsPassed, testsRun);
     return testsPassed == testsRun ? 0 : 1;

@@ -754,9 +754,11 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
         tests/mix9svq_vq_tests.cpp
         tests/mix9svq_policy_tests.cpp
         tests/mix9svq_value_tests.cpp
+        tests/mix9svq_acc_tests.cpp
     )
 
     add_executable(rapfi_tests ${TEST_ENGINE_SOURCES} ${TEST_DRIVER_SOURCES} ${HEADERS})
+    target_compile_definitions(rapfi_tests PRIVATE RAPFI_TESTS)
 
     get_target_property(_rapfi_defs rapfi COMPILE_DEFINITIONS)
     if(_rapfi_defs)

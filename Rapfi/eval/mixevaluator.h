@@ -65,10 +65,11 @@ protected:
 
     WeightReference<Weight>      weight[2];
     std::unique_ptr<Accumulator> accumulator[2];
+    /// Pending board changes per perspective. A model may flush them with its own policy.
+    std::vector<MoveCache> moveCache[2];
 
 private:
-    std::vector<MoveCache> moveCache[2];
-    std::vector<Pos>       rootHistory;
+    std::vector<Pos> rootHistory;
 };
 
 }  // namespace Evaluation::mixnet

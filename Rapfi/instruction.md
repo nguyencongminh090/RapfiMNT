@@ -6,11 +6,11 @@ to a detail file under `docs/instruction/`. Read the matching entry here before 
 
 ## Active
 
-- [EVAL-03 — `mix9svq` in-place L1/L2-resident accumulator with 1-ply leaf overlay (replacing CoW `prepareMoveMaps`)](docs/instruction/EVAL-03-mix9svq-inplace-accumulator-overlay.md)
 - [SEARCH-18 — Candidate search & shallow `mix9svq` policy/eval pruning experiments](docs/instruction/SEARCH-18-shallow-candidate-pruning-experiment.md)
 
 ## Done
 
+- [EVAL-03 — `mix9svq` versioned accumulator with fused convolution and pooling](docs/instruction/EVAL-03-mix9svq-inplace-accumulator-overlay.md) — done 2026-12-24. Kept constant-time undo and dropped the journal and leaf overlay. AVX-512 PGO cycles vs `b94de52` fell 12.92% on network AB and 12.15% on Standard MCTS 1T (5 pairs each). 10/10 search checks matched, 398/398 AVX-512 and 390/390 AVX2 tests passed.
 - [EVAL-04 — `mix9svq` value head: AVX-512 fused `starBlock`, multi-slot `group` & `quad` cache, and channel-sorted NNZ skipping](docs/instruction/EVAL-04-mix9svq-starblock-avx512-and-caching.md) — done 2026-12-22 (see todo results; only the fused kernel kept, the spill, sparsity and quad-cache premises did not hold)
 - [EVAL-05 — `mix9svq` policy head: register-resident 4-cell batched `evaluatePolicy`, NNZ `policy_l2` & `mapConv`, and AVX-512 `applySoftmax`](docs/instruction/EVAL-05-mix9svq-policy-batch-nnz-softmax.md) — done 2026-12-22 (see todo results; slice 2 rejected, the `reduceadd` premise did not hold)
 - [EVAL-02 — `mix9svq` VQMapping hot-row codebook reordering, prefetch tuning & 10-bit compact evaluation](docs/instruction/EVAL-02-mix9svq-vq-codebook-locality.md) — done 2026-12-17 (see todo results; shared `getBorderEncoding`, hot-only in-place cycle `reorderVQCodebook` +1–2 ms load time, AVX-512 `convWeights[0..8]` ZMM hoist + `RESTRICT`, early center/`changeTable[0..2]` + `PrefetchLead = 3` kept; Slice 3 10-bit split-packed rejected at +4.27..+4.89% cycles; 365/365 live-assert & ASan tests, 8/8 MCTS goldens & `BENCH` bit-identical; `mix9svq` AB -3.01% cyc / -43.1% LLCm / +4.35% NPS, MCTS 1T -2.87..-3.82%, MCTS 4T -2.16%)

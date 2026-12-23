@@ -21,8 +21,11 @@
 #include "../core/platform.h"
 #include "mixevaluator.h"
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <vector>
 
 namespace Evaluation::mix9svq {
 
@@ -32,6 +35,25 @@ struct VQMapping;
 template <class Mapping>
 struct Weight;
 class Accumulator;
+
+#ifdef RAPFI_TESTS
+/// Test hook: a copy of one perspective's accumulator state (tests/mix9svq_acc_tests.cpp).
+struct AccumulatorDump
+{
+    int                                  boardSize = 0;
+    int                                  version   = 0;  // committed stones
+    std::vector<std::array<uint32_t, 4>> indexTable;     // [N*N] line-shape codes
+    std::vector<std::array<int16_t, 64>> mapSum;         // [N*N]
+    std::vector<std::array<int16_t, 32>> mapConv;        // [(N+2)^2]; the border ring is not state
+    std::array<int32_t, 64>              global;
+    std::array<int32_t, 64>              group[3][3];
+};
+
+/// Copy the state of one perspective of a mix9svq (VQ or dense) evaluator. False for other types.
+bool dumpAccumulator(const Evaluation::Evaluator &evaluator, Color side, AccumulatorDump &out);
+/// For each playable square, list the padded output indices in its precomputed plan.
+std::vector<std::vector<uint16_t>> listTouchedOuterCells(int boardSize);
+#endif
 
 template <class Mapping>
 class MixEvaluator
@@ -49,6 +71,10 @@ public:
 
     ValueType evaluateValue(const Board &board, AccLevel level) override;
     void      evaluatePolicy(const Board &board, PolicyBuffer &policyBuffer, AccLevel level) override;
+
+#ifdef RAPFI_TESTS
+    friend bool dumpAccumulator(const Evaluation::Evaluator &, Color, AccumulatorDump &);
+#endif
 };
 
 extern template class MixEvaluator<VQMapping>;
