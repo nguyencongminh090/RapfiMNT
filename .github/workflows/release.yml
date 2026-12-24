@@ -1,0 +1,160 @@
+name: Release
+
+# Manual run: build all artifacts. Pushing a v* tag: also create a draft GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  # Built-in config BENCH signature, see Rapfi/docs/process/change-process.md.
+  # Update it together with that table.
+  BENCH_NODES: '17621937'
+  BENCH_HASH: '8c1f72e5'
+
+jobs:
+  build:
+    name: ${{ matrix.os }}-${{ matrix.arch.name }}
+    # Oldest Ubuntu runner, so the Linux binaries need only an old glibc.
+    runs-on: ${{ matrix.os == 'linux' && 'ubuntu-22.04' || 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
+        arch:
+          # "sse" is compiled with -msse4 (SSE4.2), it does not run on SSE4.1-only CPUs.
+          - { name: sse, preset: x64-clang-SSE, cpu_flags: 'sse4_2' }
+          - { name: avx2, preset: x64-clang-AVX2, cpu_flags: 'avx2 fma' }
+          - { name: avx512, preset: x64-clang-AVX512, cpu_flags: 'avx512f avx512dq avx512bw bmi2' }
+          - { name: avx512vnni, preset: x64-clang-AVX512VNNI, cpu_flags: 'avx512f avx512dq avx512bw avx512vl avx512_vnni bmi2' }
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'linux' && 'bash -eo pipefail {0}' || 'msys2 {0}' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install toolchain (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          echo | sudo bash llvm.sh 19
+          sudo apt-get install -y ninja-build llvm-19 lld-19
+          {
+            echo "CC=clang-19"
+            echo "CXX=clang++-19"
+            # Keep the binary free of libstdc++/libgcc/libatomic version requirements.
+            echo "LINK_FLAGS=-fuse-ld=lld -static-libstdc++ -static-libgcc -Wl,--as-needed"
+          } >> "$GITHUB_ENV"
+
+      - name: Install toolchain (Windows)
+        if: matrix.os == 'windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-llvm-tools
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            zip
+
+      - name: Select compiler (Windows)
+        if: matrix.os == 'windows'
+        run: |
+          {
+            echo "CC=clang"
+            echo "CXX=clang++"
+            # Fully static: the .exe must run without any MSYS2 DLL.
+            echo "LINK_FLAGS=-fuse-ld=lld -static"
+          } >> "$GITHUB_ENV"
+
+      - name: Build
+        working-directory: Rapfi
+        run: |
+          cmake --preset ${{ matrix.arch.preset }} -B build/release \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_EXE_LINKER_FLAGS="$LINK_FLAGS" -DENABLE_LTO=ON
+          cmake --build build/release --target rapfi
+
+      - name: Check runtime dependencies
+        working-directory: Rapfi/build/release
+        run: |
+          if [ "${{ matrix.os }}" = linux ]; then
+            ldd pbrain-rapfi | tee deps.txt
+          else
+            llvm-objdump -p pbrain-rapfi.exe | grep 'DLL Name' | tee deps.txt
+          fi
+          if grep -iE 'libstdc\+\+|libc\+\+|libgcc|libatomic|libwinpthread|libunwind' deps.txt; then
+            echo "::error::binary depends on a toolchain runtime library"
+            exit 1
+          fi
+
+      - name: Bench signature
+        working-directory: Rapfi/build/release
+        run: |
+          for flag in ${{ matrix.arch.cpu_flags }}; do
+            if ! grep -qw "$flag" /proc/cpuinfo; then
+              echo "::warning::${{ matrix.os }}-${{ matrix.arch.name }} NOT executed: runner CPU lacks $flag"
+              exit 0
+            fi
+          done
+          echo BENCH | ./pbrain-rapfi > bench.txt 2>&1 || { cat bench.txt; exit 1; }
+          cat bench.txt
+          grep -qw "$BENCH_NODES" bench.txt && grep -qw "$BENCH_HASH" bench.txt \
+            || { echo "::error::bench mismatch, expected $BENCH_NODES / $BENCH_HASH"; exit 1; }
+
+      - name: Package
+        run: |
+          name=rapfi-${{ matrix.os }}-${{ matrix.arch.name }}
+          mkdir -p "dist/$name"
+          cp Copying.txt AUTHORS "dist/$name/"
+          if [ "${{ matrix.os }}" = linux ]; then
+            cp Rapfi/build/release/pbrain-rapfi "dist/$name/"
+            llvm-strip-19 "dist/$name/pbrain-rapfi"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          else
+            cp Rapfi/build/release/pbrain-rapfi.exe "dist/$name/"
+            llvm-strip "dist/$name/pbrain-rapfi.exe"
+            (cd dist && zip -r "$name.zip" "$name")
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rapfi-${{ matrix.os }}-${{ matrix.arch.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME" *.tar.gz *.zip SHA256SUMS.txt
