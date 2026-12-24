@@ -12,7 +12,7 @@ permissions:
 
 env:
   # Built-in config BENCH signature, see Rapfi/docs/process/change-process.md.
-  # Update it together with that table.
+  # Update it together with that table. Network values per ISA are in the matrix.
   BENCH_NODES: '17621937'
   BENCH_HASH: '8c1f72e5'
 
@@ -27,10 +27,10 @@ jobs:
         os: [linux, windows]
         arch:
           # "sse" is compiled with -msse4 (SSE4.2), it does not run on SSE4.1-only CPUs.
-          - { name: sse, preset: x64-clang-SSE, cpu_flags: 'sse4_2' }
-          - { name: avx2, preset: x64-clang-AVX2, cpu_flags: 'avx2 fma' }
-          - { name: avx512, preset: x64-clang-AVX512, cpu_flags: 'avx512f avx512dq avx512bw bmi2' }
-          - { name: avx512vnni, preset: x64-clang-AVX512VNNI, cpu_flags: 'avx512f avx512dq avx512bw avx512vl avx512_vnni bmi2' }
+          - { name: sse, preset: x64-clang-SSE, cpu_flags: 'sse4_2', net_bench: '4587846 67932b03' }
+          - { name: avx2, preset: x64-clang-AVX2, cpu_flags: 'avx2 fma', net_bench: '4587846 67932b03' }
+          - { name: avx512, preset: x64-clang-AVX512, cpu_flags: 'avx512f avx512dq avx512bw bmi2', net_bench: '4587838 4447fd06' }
+          - { name: avx512vnni, preset: x64-clang-AVX512VNNI, cpu_flags: 'avx512f avx512dq avx512bw avx512vl avx512_vnni bmi2', net_bench: '4587838 4447fd06' }
     defaults:
       run:
         shell: ${{ matrix.os == 'linux' && 'bash -eo pipefail {0}' || 'msys2 {0}' }}
@@ -39,18 +39,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Checkout network weights (CC0)
+        uses: actions/checkout@v7
+        with:
+          repository: dhbloo/rapfi-networks
+          ref: 7eeb19b55219a48138756293f92211a1539bab4d
+          path: networks
+
       - name: Install toolchain (Linux)
         if: matrix.os == 'linux'
         run: |
           wget -q https://apt.llvm.org/llvm.sh
           echo | sudo bash llvm.sh 19
-          sudo apt-get install -y ninja-build llvm-19 lld-19
-          {
-            echo "CC=clang-19"
-            echo "CXX=clang++-19"
-            # Keep the binary free of libstdc++/libgcc/libatomic version requirements.
-            echo "LINK_FLAGS=-fuse-ld=lld -static-libstdc++ -static-libgcc -Wl,--as-needed"
-          } >> "$GITHUB_ENV"
+          sudo apt-get install -y ninja-build llvm-19 lld-19 libclang-rt-19-dev
+          # Unversioned clang, clang++ and llvm-* for the CMake presets and pgo_build.sh.
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+          # Keep the binary free of libstdc++/libgcc/libatomic version requirements.
+          echo "LDFLAGS=-fuse-ld=lld -static-libstdc++ -static-libgcc -Wl,--as-needed" >> "$GITHUB_ENV"
 
       - name: Install toolchain (Windows)
         if: matrix.os == 'windows'
@@ -60,32 +65,51 @@ jobs:
           update: true
           install: >-
             mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-compiler-rt
             mingw-w64-clang-x86_64-lld
             mingw-w64-clang-x86_64-llvm-tools
             mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-ninja
             zip
 
-      - name: Select compiler (Windows)
+      - name: Set linker flags (Windows)
         if: matrix.os == 'windows'
+        # Fully static: the .exe must run without any MSYS2 DLL.
+        run: echo "LDFLAGS=-fuse-ld=lld -static" >> "$GITHUB_ENV"
+
+      - name: Prepare network directory
         run: |
-          {
-            echo "CC=clang"
-            echo "CXX=clang++"
-            # Fully static: the .exe must run without any MSYS2 DLL.
-            echo "LINK_FLAGS=-fuse-ld=lld -static"
-          } >> "$GITHUB_ENV"
+          mkdir net
+          cp Rapfi/scripts/release_config.toml net/config.toml
+          cp networks/mix9svq/*.bin.lz4 networks/classical/model260809.bin net/
+
+      # PGO trains by running the binary, so it needs a runner CPU with this ISA.
+      - name: Check runner CPU
+        run: |
+          pgo=yes
+          for flag in ${{ matrix.arch.cpu_flags }}; do
+            if ! grep -qw "$flag" /proc/cpuinfo; then
+              echo "::warning::${{ matrix.os }}-${{ matrix.arch.name }}: runner CPU lacks $flag, building WITHOUT PGO and without bench checks"
+              pgo=no
+              break
+            fi
+          done
+          echo "PGO=$pgo" >> "$GITHUB_ENV"
 
       - name: Build
         working-directory: Rapfi
         run: |
-          cmake --preset ${{ matrix.arch.preset }} -B build/release \
-            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-            -DCMAKE_EXE_LINKER_FLAGS="$LINK_FLAGS" -DENABLE_LTO=ON
-          cmake --build build/release --target rapfi
+          if [ "$PGO" = yes ]; then
+            PGO_NET_DIR=../net scripts/pgo_build.sh ${{ matrix.arch.preset }}
+            echo "BIN_DIR=build/${{ matrix.arch.preset }}-pgo-use" >> "$GITHUB_ENV"
+          else
+            cmake --preset ${{ matrix.arch.preset }} -B build/release -DENABLE_LTO=ON
+            cmake --build build/release --target rapfi
+            echo "BIN_DIR=build/release" >> "$GITHUB_ENV"
+          fi
 
       - name: Check runtime dependencies
-        working-directory: Rapfi/build/release
+        working-directory: Rapfi/${{ env.BIN_DIR }}
         run: |
           if [ "${{ matrix.os }}" = linux ]; then
             ldd pbrain-rapfi | tee deps.txt
@@ -97,31 +121,39 @@ jobs:
             exit 1
           fi
 
-      - name: Bench signature
-        working-directory: Rapfi/build/release
+      - name: Bench signatures
+        if: env.PGO == 'yes'
         run: |
-          for flag in ${{ matrix.arch.cpu_flags }}; do
-            if ! grep -qw "$flag" /proc/cpuinfo; then
-              echo "::warning::${{ matrix.os }}-${{ matrix.arch.name }} NOT executed: runner CPU lacks $flag"
-              exit 0
-            fi
-          done
-          echo BENCH | ./pbrain-rapfi > bench.txt 2>&1 || { cat bench.txt; exit 1; }
-          cat bench.txt
-          grep -qw "$BENCH_NODES" bench.txt && grep -qw "$BENCH_HASH" bench.txt \
-            || { echo "::error::bench mismatch, expected $BENCH_NODES / $BENCH_HASH"; exit 1; }
+          bin="$PWD/Rapfi/$BIN_DIR/pbrain-rapfi"
+          status=0
+          check() { # <directory to run in> <nodes> <hash>
+            (cd "$1" && echo BENCH | "$bin") > bench.txt 2>&1 || status=1
+            cat bench.txt
+            grep -qw "$2" bench.txt && grep -qw "$3" bench.txt \
+              || { echo "::error::bench mismatch in $1, expected $2 / $3"; status=1; }
+          }
+          # Built-in config: the build directory has no config.toml.
+          check "Rapfi/$BIN_DIR" "$BENCH_NODES" "$BENCH_HASH"
+          check net ${{ matrix.arch.net_bench }}
+          exit $status
+
+      - name: Show PGO training logs
+        if: failure() && env.PGO == 'yes'
+        run: tail -n 40 Rapfi/build/*-pgo-gen/train-*.log || true
 
       - name: Package
         run: |
           name=rapfi-${{ matrix.os }}-${{ matrix.arch.name }}
+          if [ "$PGO" != yes ]; then name=$name-nopgo; fi
           mkdir -p "dist/$name"
-          cp Copying.txt AUTHORS "dist/$name/"
+          cp Copying.txt AUTHORS net/* "dist/$name/"
+          cp networks/LICENSE "dist/$name/NETWORKS-LICENSE.txt"
           if [ "${{ matrix.os }}" = linux ]; then
-            cp Rapfi/build/release/pbrain-rapfi "dist/$name/"
-            llvm-strip-19 "dist/$name/pbrain-rapfi"
+            cp "Rapfi/$BIN_DIR/pbrain-rapfi" "dist/$name/"
+            llvm-strip "dist/$name/pbrain-rapfi"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           else
-            cp Rapfi/build/release/pbrain-rapfi.exe "dist/$name/"
+            cp "Rapfi/$BIN_DIR/pbrain-rapfi.exe" "dist/$name/"
             llvm-strip "dist/$name/pbrain-rapfi.exe"
             (cd dist && zip -r "$name.zip" "$name")
           fi

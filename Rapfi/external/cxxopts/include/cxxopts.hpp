@@ -28,6 +28,7 @@ THE SOFTWARE.
 #include <cctype>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <iostream>
 #include <limits>
 #include <list>
