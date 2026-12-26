@@ -495,10 +495,10 @@ void setDatabase()
     }
 }
 
-void restart()
+void restart(bool clearMemory)
 {
     board->newGame(options.rule);
-    Search::Engine.clear(false);
+    Search::Engine.clear(clearMemory);
     std::cout << "OK" << std::endl;
 }
 
@@ -511,12 +511,14 @@ void start()
         return;
     }
 
-    if (!board || boardSize != board->size()) {
+    // The position key does not contain the board size, so entries of another size are wrong here.
+    const bool sizeChanged = board && boardSize != board->size();
+    if (!board || sizeChanged) {
         auto candidateRange = candRange.value_or(Config::GeneralCfg.defaultCandidateRange);
         board               = std::make_unique<Board>(boardSize, candidateRange);
     }
 
-    restart();
+    restart(sizeChanged);
 }
 
 void rectStart()
@@ -1037,7 +1039,7 @@ bool runProtocol()
     else if (cmd == "LOADMODEL")           loadModel();
     else if (cmd == "EXPORTMODEL")         exportModel();
     else if (cmd == "BENCH")               benchmark();
-    else if (cmd == "RESTART")             CheckBoardOK(restart);
+    else if (cmd == "RESTART")             CheckBoardOK([] { restart(false); });
     else if (cmd == "TAKEBACK")            CheckBoardOK(takeBack);
     else if (cmd == "BEGIN")               CheckBoardOK(begin);
     else if (cmd == "TURN")                CheckBoardOK(turn);

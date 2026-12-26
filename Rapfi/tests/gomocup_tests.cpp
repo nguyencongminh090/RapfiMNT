@@ -32,6 +32,9 @@
 #include "../core/pos.h"
 #include "../core/types.h"
 #include "../game/board.h"
+#include "../search/ab/parameter.h"
+#include "../search/ab/searcher.h"
+#include "../search/hashtable.h"
 #include "../search/searchcommon.h"
 #include "../search/searchengine.h"
 #include "../search/searchthread.h"
@@ -321,6 +324,100 @@ void test_runProtocol_commandWhileThinking_isDropped()
     assert(next == "ABOUT");
 }
 
+// ---------------------------------------------------------------------------
+// CMD-03: search state across START, RESTART and a thread-count change.
+
+constexpr HashKey kProbeKey = 0x9E3779B97F4A7C15ull;
+
+void storeProbeEntry()
+{
+    Search::TT.store(kProbeKey, Value(12), Value(34), false, BOUND_EXACT, Pos {7, 7}, 5, 0);
+}
+
+/// probe() also returns true for an unused entry, so the content is compared.
+bool hasProbeEntry()
+{
+    Value ttValue = VALUE_NONE, ttEval = VALUE_NONE;
+    bool  ttIsPv  = false;
+    Bound ttBound = BOUND_NONE;
+    Pos   ttMove  = Pos::NONE;
+    int   ttDepth = 0;
+    bool  hit = Search::TT.probe(kProbeKey, ttValue, ttEval, ttIsPv, ttBound, ttMove, ttDepth, 0);
+    return hit && ttValue == Value(12) && ttBound == BOUND_EXACT && ttMove == Pos {7, 7};
+}
+
+/// Run `input` with the output discarded.
+void runProtocolSilently(const std::string &input)
+{
+    ScopedCoutCapture out;
+    runProtocolOn(input);
+    Search::Engine.waitForIdle();
+}
+
+void start_boardSizeChanged_clearsTranspositionTable()
+{
+    // Arrange
+    resetProtocolState();
+    storeProbeEntry();
+    assert(hasProbeEntry());
+
+    // Act
+    runProtocolSilently("START 20\n");
+
+    // Assert
+    assert(GP::board->size() == 20);
+    assert(!hasProbeEntry());
+    resetProtocolState();
+}
+
+void start_sameBoardSize_keepsTranspositionTable()
+{
+    // Arrange
+    resetProtocolState();
+    storeProbeEntry();
+
+    // Act
+    runProtocolSilently("START 15\n");
+
+    // Assert
+    assert(GP::board->size() == 15);
+    assert(hasProbeEntry());
+}
+
+void restart_keepsTranspositionTable()
+{
+    // Arrange
+    resetProtocolState();
+    storeProbeEntry();
+
+    // Act
+    runProtocolSilently("RESTART\n");
+
+    // Assert
+    assert(hasProbeEntry());
+}
+
+void searchMain_threadCountChangedAfterStart_rebuildsReductionTable()
+{
+    // Arrange: the table was built for four threads, then the client asks for one.
+    const size_t savedThreads = Search::Engine.size();
+    Search::Engine.setNumThreads(4);
+    resetProtocolState();
+    auto *searcher = dynamic_cast<Search::AB::ABSearcher *>(Search::Engine.searcher());
+    assert(searcher);
+    std::array<Depth, MAX_MOVES + 1> expected[RULE_NB];
+    Search::AB::initReductionLUT(expected, 1);
+
+    // Act
+    runProtocolSilently("INFO THREAD_NUM 1\nBOARD\n7,7,2\n8,8,1\n7,9,2\nDONE\n");
+
+    // Assert
+    assert(Search::Engine.size() == 1);
+    for (int r = 0; r < RULE_NB; r++)
+        assert(searcher->reductions[r] == expected[r]);
+    Search::Engine.setNumThreads(savedThreads);
+}
+
 }  // namespace
 
 void runGomocupTests()
@@ -328,4 +425,8 @@ void runGomocupTests()
     RUN_TEST(test_runProtocol_commandWhileThinking_isDropped);
     RUN_TEST(test_think_moveFlushedToClient_thinkingAlreadyCleared);
     RUN_TEST(test_runProtocol_boardSentRightAfterMove_isProcessed);
+    RUN_TEST(start_boardSizeChanged_clearsTranspositionTable);
+    RUN_TEST(start_sameBoardSize_keepsTranspositionTable);
+    RUN_TEST(restart_keepsTranspositionTable);
+    RUN_TEST(searchMain_threadCountChangedAfterStart_rebuildsReductionTable);
 }

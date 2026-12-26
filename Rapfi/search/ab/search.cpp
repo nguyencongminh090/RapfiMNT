@@ -337,15 +337,13 @@ size_t ABSearcher::getMemoryLimit() const
 
 void ABSearcher::clear(SearchEngine &pool, bool clearAllMemory)
 {
-    // The reduction LUT and the shared TT are read by search threads; make
-    // sure none is still draining a stopped search before rewriting them.
+    // The shared TT is read by search threads; make sure none is still
+    // draining a stopped search before rewriting it.
     pool.waitForIdle();
 
     // Clear time control variables for one game
     previousTimeReduction = 1.0f;
     previousBestValue     = VALUE_NONE;
-
-    initReductionLUT(reductions, pool.size());
 
     if (clearAllMemory)
         TT.clear();
@@ -437,6 +435,10 @@ const RootMove *ABSearcher::searchMain(SearchThread &th)
     }
 
     preparePvNodeCounters(th);
+
+    // The table depends on the thread count, which can change without a clear().
+    // Other threads are idle until runOnAllThreads() below.
+    initReductionLUT(reductions, th.engine.size());
 
     // Init transposition table generation
     TT.incGeneration();

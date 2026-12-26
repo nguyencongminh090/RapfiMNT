@@ -10,6 +10,7 @@ No open items.
 
 ## Done
 
+- [CMD-03 — State kept across a board-size change and a thread-count change](docs/todo/CMD-03-stale-state-after-start-and-threads.md) — `START` with a new size clears the search memory (MCTS crash 20 → 15 fixed); the LMR table is built at the start of each search. Class C. Done 2026-12-26: 407/407 tests, all 10 identity checks unchanged.
 - [PERF-08 — Batch board line updates](docs/todo/PERF-08-board-line-batches.md) — done 2026-12-24. AVX-512 PGO cycles vs `496ec1b` fell 12.67% on classical AB, 2.83% on mix9svq AB and 4.27% on Standard MCTS 1T (5 pairs each). All 10 search checks matched, 403/403 AVX-512 and 393/393 AVX2 tests passed.
 - [SEARCH-18 — Candidate search & shallow `mix9svq` policy/eval pruning experiments](docs/todo/SEARCH-18-shallow-candidate-pruning-experiment.md) — closed 2026-12-24 (user), not pursued: no diagnostics or experiments run, no code change.
 - [EVAL-03 — `mix9svq` versioned accumulator with fused convolution and pooling](docs/todo/EVAL-03-mix9svq-inplace-accumulator-overlay.md) — done 2026-12-24. Kept constant-time undo and dropped the journal and leaf overlay. AVX-512 PGO cycles vs `b94de52` fell 12.92% on network AB and 12.15% on Standard MCTS 1T (5 pairs each). 10/10 search checks matched, 398/398 AVX-512 and 390/390 AVX2 tests passed.
