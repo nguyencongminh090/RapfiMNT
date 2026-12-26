@@ -84,6 +84,10 @@ scripts/engine_bench.py ab <base-bin> <new-bin> <label> classical:5 mix:5 mcts1t
 
 ## 4. Strength (self-play)
 
+Use the [paired match and replay commands](../instruction/TEST-02-paired-sprt.md#run-and-replay)
+with a predeclared clock, hypotheses and pair cap. Budget for first-move network loading,
+especially both Renju weights. Retain failed runs and their logs separately.
+
 Needed when search output changes. Not needed when output is identical.
 
 - **Openings:** `pbrain-rapfi opengen`, or the user's balanced list. Each opening is played with both

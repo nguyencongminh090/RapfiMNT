@@ -10,6 +10,8 @@ No open items.
 
 ## Done
 
+- [TEST-02 — Run replayable color-paired matches and SPRT](docs/instruction/TEST-02-paired-sprt.md) — done 2026-12-26. 6/6 real games replayed across all three rules. 52 Python and 436 C++ tests passed, 10/10 search checks matched.
+- [TEST-01 — Import and validate Momoku opening books](docs/instruction/TEST-01-opening-books.md) — done 2026-12-26. All 15,360 positions passed, 19 Python and 436 C++ tests passed, 10/10 search comparisons identical.
 - [PERF-08 — Batch board line updates](docs/instruction/PERF-08-board-line-batches.md) — done 2026-12-24. AVX-512 PGO cycles vs `496ec1b` fell 12.67% on classical AB, 2.83% on mix9svq AB and 4.27% on Standard MCTS 1T (5 pairs each). All 10 search checks matched, 403/403 AVX-512 and 393/393 AVX2 tests passed.
 - [SEARCH-18 — Candidate search & shallow `mix9svq` policy/eval pruning experiments](docs/instruction/SEARCH-18-shallow-candidate-pruning-experiment.md) — closed 2026-12-24 (user), not pursued: no diagnostics or experiments run, no code change.
 - [EVAL-03 — `mix9svq` versioned accumulator with fused convolution and pooling](docs/instruction/EVAL-03-mix9svq-inplace-accumulator-overlay.md) — done 2026-12-24. Kept constant-time undo and dropped the journal and leaf overlay. AVX-512 PGO cycles vs `b94de52` fell 12.92% on network AB and 12.15% on Standard MCTS 1T (5 pairs each). 10/10 search checks matched, 398/398 AVX-512 and 390/390 AVX2 tests passed.

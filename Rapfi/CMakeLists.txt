@@ -733,6 +733,7 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
 
     set(TEST_DRIVER_SOURCES
         tests/testmain.cpp
+        tests/opening_replay.cpp
         tests/generateRootMoves_tests.cpp
         tests/analyzeMoves_tests.cpp
         tests/simd_linear_tests.cpp
@@ -796,4 +797,21 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
 
     enable_testing()
     add_test(NAME rapfi_tests COMMAND rapfi_tests)
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME opening_books
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                "RAPFI_TESTS=$<TARGET_FILE:rapfi_tests>"
+                "RAPFI_ENGINE=$<TARGET_FILE:rapfi>"
+                "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_openings.py")
+        if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
+            add_test(NAME paired_match
+                COMMAND "${CMAKE_COMMAND}" -E env
+                    "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                    "RAPFI_TESTS=$<TARGET_FILE:rapfi_tests>"
+                    "RAPFI_ENGINE=$<TARGET_FILE:rapfi>"
+                    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_paired_match.py")
+        endif()
+    endif()
 endif()

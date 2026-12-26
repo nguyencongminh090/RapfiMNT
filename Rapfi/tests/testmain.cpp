@@ -30,6 +30,7 @@
 #include <cassert>
 #include <cstdio>
 
+int checkOpenings(bool game);
 void runGenerateRootMovesTests();
 void runAnalyzeMovesTests();
 void runSimdLinearTests();
@@ -73,6 +74,11 @@ int main(int argc, char *argv[])
         std::fprintf(stderr, "failed to load config\n");
         return 1;
     }
+
+    if (argc == 2 && std::string(argv[1]) == "--check-openings")
+        return checkOpenings(false);
+    if (argc == 2 && std::string(argv[1]) == "--check-games")
+        return checkOpenings(true);
 
     runGenerateRootMovesTests();
     runAnalyzeMovesTests();
