@@ -24,6 +24,7 @@
 #include "testutil.h"
 
 #include "../core/types.h"
+#include "../game/board.h"
 #include "../search/ab/parameter.h"
 #include "../search/ab/searcher.h"
 
@@ -32,6 +33,7 @@
 
 using Search::AB::razorMargin;
 using Search::AB::razorThreatNode;
+using Search::AB::trustsFutility;
 
 namespace {
 
@@ -146,6 +148,63 @@ void razorThreatNode_allRules_matchesBaseExpressionWithSentinelEval()
     assertMatchesBaseSweep<RENJU>();
 }
 
+// SEARCH-19: reverse futility guard.
+
+void trustsFutility_noThreats_returnsTrue()
+{
+    assert(trustsFutility(0, NONE, NONE));
+    assert(trustsFutility(0, F_FLEX3_2X, F_FLEX3_2X));
+}
+
+void trustsFutility_opponentFourThree_returnsFalse()
+{
+    assert(!trustsFutility(1, NONE, NONE));
+    assert(!trustsFutility(3, NONE, NONE));
+}
+
+void trustsFutility_selfConsecutiveBlockFour_returnsFalse()
+{
+    assert(!trustsFutility(0, E_BLOCK4, E_BLOCK4));
+    assert(!trustsFutility(0, C_BLOCK4_FLEX3, D_BLOCK4_PLUS));
+}
+
+void trustsFutility_singleBlockFour_returnsTrue()
+{
+    assert(trustsFutility(0, E_BLOCK4, F_FLEX3_2X));
+    assert(trustsFutility(0, F_FLEX3_2X, E_BLOCK4));
+}
+
+/// `attacker` gets a blocked three on row 7 and an open two on column 7, so (7,7) is a four-three.
+void assertFourThreeBoardIsNotTrusted(Color attacker)
+{
+    // Arrange
+    const Pos attack[]  = {{4, 7}, {5, 7}, {6, 7}, {7, 8}, {7, 9}};
+    const Pos defence[] = {{3, 7}, {0, 0}, {14, 0}, {0, 14}, {14, 14}};
+    Board     board(15, CandidateRange::SQUARE3_LINE4);
+    board.newGame(FREESTYLE);
+    if (attacker == WHITE)
+        board.move<FREESTYLE>(Pos {0, 7});
+    for (int i = 0; i < 5; i++) {
+        board.move<FREESTYLE>(attack[i]);
+        board.move<FREESTYLE>(defence[i]);
+    }
+
+    // Act
+    const uint16_t attackerCount = board.p4Count(attacker, C_BLOCK4_FLEX3);
+    const uint16_t defenderCount = board.p4Count(~attacker, C_BLOCK4_FLEX3);
+
+    // Assert
+    assert(board.pattern4(Pos {7, 7}, attacker) == C_BLOCK4_FLEX3);
+    assert(!trustsFutility(attackerCount, NONE, NONE));
+    assert(trustsFutility(defenderCount, NONE, NONE));
+}
+
+void trustsFutility_boardWithOpponentFourThree_returnsFalse()
+{
+    assertFourThreeBoardIsNotTrusted(BLACK);
+    assertFourThreeBoardIsNotTrusted(WHITE);
+}
+
 }  // namespace
 
 void runRazorTests()
@@ -158,4 +217,9 @@ void runRazorTests()
     RUN_TEST(razorThreatNode_freestyleShallow_noDropAtVeryShortMatedAlpha);
     RUN_TEST(razorThreatNode_renjuShallow_noDropAtVeryShortMatedAlpha);
     RUN_TEST(razorThreatNode_allRules_matchesBaseExpressionWithSentinelEval);
+    RUN_TEST(trustsFutility_noThreats_returnsTrue);
+    RUN_TEST(trustsFutility_opponentFourThree_returnsFalse);
+    RUN_TEST(trustsFutility_selfConsecutiveBlockFour_returnsFalse);
+    RUN_TEST(trustsFutility_singleBlockFour_returnsTrue);
+    RUN_TEST(trustsFutility_boardWithOpponentFourThree_returnsFalse);
 }

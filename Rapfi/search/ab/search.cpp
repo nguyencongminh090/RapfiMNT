@@ -1536,7 +1536,9 @@ Value search(Board       &board,
     if (!PvNode && !oppo4 && eval < VALUE_MATE_IN_MAX_PLY  // Do not return unproven wins
         && beta > VALUE_MATED_IN_MAX_PLY                   // Confirm non-losing move exists
         && eval - futilityMargin<Rule>(depth - 1, cutNode && !ttHit, improvement > 0) >= beta
-        && !((ss - 2)->moveP4[self] >= E_BLOCK4 && (ss - 4)->moveP4[self] >= E_BLOCK4))
+        && trustsFutility(board.p4Count(oppo, C_BLOCK4_FLEX3),
+                          (ss - 2)->moveP4[self],
+                          (ss - 4)->moveP4[self]))
         return eval;
 
     // Step 9. Null move pruning (~3 elo)

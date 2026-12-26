@@ -10,6 +10,7 @@ No open items.
 
 ## Done
 
+- [SEARCH-19 — Guard reverse futility against an opponent four-three](docs/todo/SEARCH-19-four-three-futility-guard.md) — port of upstream `dcf1507`. Class B. Done 2026-12-26: built-in `BENCH` `18322302 / b7d2fd11`; alone -4.1 Elo [-13.3, +5.2] on Standard at fixed nodes, so it is judged together with SEARCH-20.
 - [CMD-03 — State kept across a board-size change and a thread-count change](docs/todo/CMD-03-stale-state-after-start-and-threads.md) — `START` with a new size clears the search memory (MCTS crash 20 → 15 fixed); the LMR table is built at the start of each search. Class C. Done 2026-12-26: 407/407 tests, all 10 identity checks unchanged.
 - [PERF-08 — Batch board line updates](docs/todo/PERF-08-board-line-batches.md) — done 2026-12-24. AVX-512 PGO cycles vs `496ec1b` fell 12.67% on classical AB, 2.83% on mix9svq AB and 4.27% on Standard MCTS 1T (5 pairs each). All 10 search checks matched, 403/403 AVX-512 and 393/393 AVX2 tests passed.
 - [SEARCH-18 — Candidate search & shallow `mix9svq` policy/eval pruning experiments](docs/todo/SEARCH-18-shallow-candidate-pruning-experiment.md) — closed 2026-12-24 (user), not pursued: no diagnostics or experiments run, no code change.

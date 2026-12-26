@@ -126,6 +126,13 @@ constexpr bool razorThreatNode(Depth d, Value alpha)
     return VALUE_NONE + razorMargin<R>(d) < alpha;
 }
 
+/// Whether a static eval above beta may cut the node. A forcing sequence can refute it when the
+/// opponent has a four-three cell, or when we made a blocked four on both of our last two moves.
+constexpr bool trustsFutility(uint16_t oppoFourThrees, Pattern4 selfP4Ply2, Pattern4 selfP4Ply4)
+{
+    return !oppoFourThrees && !(selfP4Ply2 >= E_BLOCK4 && selfP4Ply4 >= E_BLOCK4);
+}
+
 /// Static futility pruning depth & margins
 template <Rule R>
 constexpr Value futilityMargin(Depth d, bool noTTCutNode, bool improving)

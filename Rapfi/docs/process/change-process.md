@@ -57,12 +57,14 @@ safe; they are not paperwork, and none of them scales with the size of the chang
 
 | Check | Nodes / Hash | Valid since |
 |---|---|---|
-| Built-in `BENCH` (classical alpha-beta) | `17621937 / 8c1f72e5` | 2026-11-03, upstream 0.44.1 |
-| Network `BENCH` (`build/yixin-net/config.toml`, mix9svq alpha-beta) | `4587838 / 4447fd06` | 2026-11-04 |
+| Built-in `BENCH` (classical alpha-beta) | `18322302 / b7d2fd11` | 2026-12-26, SEARCH-19 |
+| Network `BENCH` (`build/yixin-net/config.toml`, mix9svq alpha-beta) | `4315214 / cb266249` | 2026-12-26, SEARCH-19 |
 | MCTS and VCN goldens | no fixed value: compare against a base binary | |
 
-Both values are the same on gcc and clang, AVX512+VNNI. Older todo records use the built-in value
-`16733809 / 4621a98a` (2026-09-09).
+Measured with clang on SSE, AVX2, AVX512 and AVX512+VNNI: all four agree. Before SEARCH-19 the values
+were `17621937 / 8c1f72e5` and `4587838 / 4447fd06` (SSE and AVX2 network: `4587846 / 67932b03`; the
+cause of that difference is unknown, so the ISAs may differ again). Older todo records use the
+built-in value `16733809 / 4621a98a` (2026-09-09).
 
 ## Why the model changed
 

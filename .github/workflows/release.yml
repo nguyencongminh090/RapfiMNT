@@ -13,8 +13,8 @@ permissions:
 env:
   # Built-in config BENCH signature, see Rapfi/docs/process/change-process.md.
   # Update it together with that table. Network values per ISA are in the matrix.
-  BENCH_NODES: '17621937'
-  BENCH_HASH: '8c1f72e5'
+  BENCH_NODES: '18322302'
+  BENCH_HASH: 'b7d2fd11'
 
 jobs:
   build:
@@ -27,10 +27,10 @@ jobs:
         os: [linux, windows]
         arch:
           # "sse" is compiled with -msse4 (SSE4.2), it does not run on SSE4.1-only CPUs.
-          - { name: sse, preset: x64-clang-SSE, cpu_flags: 'sse4_2', net_bench: '4587846 67932b03' }
-          - { name: avx2, preset: x64-clang-AVX2, cpu_flags: 'avx2 fma', net_bench: '4587846 67932b03' }
-          - { name: avx512, preset: x64-clang-AVX512, cpu_flags: 'avx512f avx512dq avx512bw bmi2', net_bench: '4587838 4447fd06' }
-          - { name: avx512vnni, preset: x64-clang-AVX512VNNI, cpu_flags: 'avx512f avx512dq avx512bw avx512vl avx512_vnni bmi2', net_bench: '4587838 4447fd06' }
+          - { name: sse, preset: x64-clang-SSE, cpu_flags: 'sse4_2', net_bench: '4315214 cb266249' }
+          - { name: avx2, preset: x64-clang-AVX2, cpu_flags: 'avx2 fma', net_bench: '4315214 cb266249' }
+          - { name: avx512, preset: x64-clang-AVX512, cpu_flags: 'avx512f avx512dq avx512bw bmi2', net_bench: '4315214 cb266249' }
+          - { name: avx512vnni, preset: x64-clang-AVX512VNNI, cpu_flags: 'avx512f avx512dq avx512bw avx512vl avx512_vnni bmi2', net_bench: '4315214 cb266249' }
     defaults:
       run:
         shell: ${{ matrix.os == 'linux' && 'bash -eo pipefail {0}' || 'msys2 {0}' }}
