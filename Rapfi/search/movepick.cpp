@@ -631,11 +631,15 @@ auto MovePicker::orderingScorer(Color self, [[maybe_unused]] bool trace)
             }
         }
     }
+    MainHistory::Rows rows {};
+    if (bool(Type & MAIN_HISTORY) && historyScoring.mainHistory)
+        rows = historyScoring.mainHistory->continuationRows(board);
+
     return [=](ScoredMove &m) {
         int historyBonus = 0;
         if (bool(Type & MAIN_HISTORY) && historyScoring.mainHistory) {
             auto type    = board.pattern4(m.pos, self) >= H_FLEX3 ? HIST_ATTACK : HIST_QUIET;
-            historyBonus = historyScoring.mainHistory->orderingBonus(self, m.pos, type);
+            historyBonus = historyScoring.mainHistory->orderingBonus(self, m.pos, type, rows);
         }
 
         int counterMoveBonus = 0;
@@ -682,6 +686,7 @@ NO_INLINE ScoredMove *MovePicker::generateClassicalMain()
     const int   cmBonus     = historyScoring.counterMoveBonus;
     const auto *mainHistory = historyScoring.mainHistory;
     const auto &crossTable  = scorer.policyCrossTable();
+    const auto  rows = mainHistory ? mainHistory->continuationRows(board) : MainHistory::Rows {};
 
     // PERF-06: hoist loop-invariant policyCrossActive and mainHistory null checks outside
     // FOR_EVERY_CAND_POS, keep best/bestScore/out in local registers, and read pattern4x2[pos]
@@ -718,7 +723,7 @@ NO_INLINE ScoredMove *MovePicker::generateClassicalMain()
             int total = rawScore;
             if constexpr (HasHistory) {
                 const auto type = selfP4 >= H_FLEX3 ? HIST_ATTACK : HIST_QUIET;
-                total += mainHistory->orderingBonus(self, pos, type);
+                total += mainHistory->orderingBonus(self, pos, type, rows);
             }
             if (pos == counterMove) {
                 if constexpr (!CrossActive && !HasHistory)

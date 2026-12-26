@@ -57,8 +57,8 @@ safe; they are not paperwork, and none of them scales with the size of the chang
 
 | Check | Nodes / Hash | Valid since |
 |---|---|---|
-| Built-in `BENCH` (classical alpha-beta) | `18322302 / b7d2fd11` | 2026-12-26, SEARCH-19 |
-| Network `BENCH` (`build/yixin-net/config.toml`, mix9svq alpha-beta) | `4315214 / cb266249` | 2026-12-26, SEARCH-19 |
+| Built-in `BENCH` (classical alpha-beta) | `13847260 / faff749a` | 2026-12-26, SEARCH-19 and SEARCH-20 |
+| Network `BENCH` (`build/yixin-net/config.toml`, mix9svq alpha-beta) | `3640842 / d0c6a886` | 2026-12-26, SEARCH-19 and SEARCH-20 |
 | MCTS and VCN goldens | no fixed value: compare against a base binary | |
 
 Measured with clang on SSE, AVX2, AVX512 and AVX512+VNNI: all four agree. Before SEARCH-19 the values

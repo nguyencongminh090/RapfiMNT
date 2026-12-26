@@ -1085,7 +1085,10 @@ std::vector<EmittedMove> referenceMainSequence(Rule                             
         if (hist.mainHistory) {
             auto type    = board.pattern4(m->pos, self) >= H_FLEX3 ? Search::HIST_ATTACK
                                                                     : Search::HIST_QUIET;
-            historyBonus = hist.mainHistory->orderingBonus(self, m->pos, type);
+            historyBonus = hist.mainHistory->orderingBonus(self,
+                                                           m->pos,
+                                                           type,
+                                                           hist.mainHistory->continuationRows(board));
         }
         int counterBonus = 0;
         if (m->pos == counterMove && counterMoveP4 <= board.pattern4(m->pos, self))
@@ -1127,22 +1130,10 @@ void movePicker_evaluatorMainLazyRemainder_emitsExactSameSequenceAsEagerSort()
     Search::SearchThread *th = Search::Engine.main();
     assert(th != nullptr);
 
-    Search::MainHistory        mainHist;
+    auto                       mainHist = std::make_unique<Search::MainHistory>();
     Search::CounterMoveHistory cmHist;
-    mainHist.clear(STANDARD);
+    mainHist->clear(STANDARD);
     cmHist.init({Pos::NONE, NONE});
-
-    // Populate deterministic history bonuses.
-    PRNG prng(4242);
-    for (int y = 0; y < 15; y++) {
-        for (int x = 0; x < 15; x++) {
-            Pos p(x, y);
-            mainHist.update(BLACK, p, Search::HIST_QUIET, int(prng() % 4000) - 2000);
-            mainHist.update(BLACK, p, Search::HIST_ATTACK, int(prng() % 4000) - 2000);
-            mainHist.update(WHITE, p, Search::HIST_QUIET, int(prng() % 4000) - 2000);
-            mainHist.update(WHITE, p, Search::HIST_ATTACK, int(prng() % 4000) - 2000);
-        }
-    }
 
     // Scenario A: 15x15 FULL_BOARD (n > InsertionSortLimit), with ttMove = NONE / top1 / top2 / mid,
     // both with and without history/countermove.
@@ -1158,12 +1149,23 @@ void movePicker_evaluatorMainLazyRemainder_emitsExactSameSequenceAsEagerSort()
             src.move(STANDARD, p);
         Board board(src, th);
 
+        // Populate deterministic history bonuses from the scored board, so that its two
+        // continuation rows are filled too.
+        PRNG prng(4242);
+        for (int y = 0; y < 15; y++) {
+            for (int x = 0; x < 15; x++) {
+                Pos p(x, y);
+                mainHist->update(board, p, Search::HIST_QUIET, int(prng() % 4000) - 2000);
+                mainHist->update(board, p, Search::HIST_ATTACK, int(prng() % 4000) - 2000);
+            }
+        }
+
         Pos lastMove = board.getLastMove();
         cmHist[~board.sideToMove()][lastMove.moveIndex()] = {Pos(6, 6), NONE};
 
         const Search::MoveHistoryScoring histCases[] = {
             {},
-            {&mainHist, &cmHist, 33},
+            {mainHist.get(), &cmHist, 33},
         };
         for (const auto &hist : histCases) {
             const auto baseSeq = referenceMainSequence(STANDARD, board, Pos::NONE, hist, th->evaluator.get());
@@ -1355,16 +1357,16 @@ void generateClassicalMain_withAndWithoutPolicyCrossAndHistory_matchesReferenceP
             }
 
             // Populate MainHistory & CounterMoveHistory (including tie-breaking countermove).
-            Search::MainHistory        mainHist;
+            auto                       mainHist = std::make_unique<Search::MainHistory>();
             Search::CounterMoveHistory cmHist;
-            mainHist.clear(rule);
+            mainHist->clear(rule);
             cmHist.init({Pos::NONE, NONE});
             PRNG prng(777 + int(rule) * 13 + int(range));
             for (int y = 0; y < 15; y++) {
                 for (int x = 0; x < 15; x++) {
                     Pos p(x, y);
-                    mainHist.update(self, p, Search::HIST_QUIET, int(prng() % 6000) - 3000);
-                    mainHist.update(self, p, Search::HIST_ATTACK, int(prng() % 6000) - 3000);
+                    mainHist->update(board, p, Search::HIST_QUIET, int(prng() % 6000) - 3000);
+                    mainHist->update(board, p, Search::HIST_ATTACK, int(prng() % 6000) - 3000);
                 }
             }
             const Pos lastMove = board.getLastMove();
@@ -1383,7 +1385,7 @@ void generateClassicalMain_withAndWithoutPolicyCrossAndHistory_matchesReferenceP
                     for (Pattern4 cmReqP4 : {NONE, H_FLEX3}) {
                         cmHist[~self][lastMove.moveIndex()] = {Pos(7, 6), cmReqP4};
                         Search::MoveHistoryScoring hist {
-                            enableHist ? &mainHist : nullptr,
+                            enableHist ? mainHist.get() : nullptr,
                             enableHist ? &cmHist : nullptr,
                             35,
                         };
@@ -1395,6 +1397,101 @@ void generateClassicalMain_withAndWithoutPolicyCrossAndHistory_matchesReferenceP
             }
         }
     }
+}
+
+// --------------------------------------------------------------------------
+// Two-ply continuation history
+
+std::unique_ptr<Board> boardAfter(std::vector<Pos> moves)
+{
+    auto board = std::make_unique<Board>(15, CandidateRange::SQUARE3_LINE4);
+    board->newGame(FREESTYLE);
+    for (Pos p : moves)
+        board->move(FREESTYLE, p);
+    return board;
+}
+
+std::unique_ptr<Search::MainHistory> clearedHistory()
+{
+    auto hist = std::make_unique<Search::MainHistory>();
+    hist->clear(FREESTYLE);
+    return hist;
+}
+
+void continuationRows_afterUpdate_splitByEachOfTheLastTwoMoves()
+{
+    // Arrange: black to move on every board; only the last two moves identify the rows
+    const Pos  move  = Pos(9, 9);
+    const int  idx   = move.moveIndex();
+    const auto board = boardAfter({Pos(7, 7), Pos(8, 8)});
+    auto       hist  = clearedHistory();
+
+    // Act
+    hist->update(*board, move, Search::HIST_QUIET, 1000);
+
+    // Assert
+    const auto same = hist->continuationRows(*board);
+    assert(same.reply[idx].get() == 1000 && same.followUp[idx].get() == 1000);
+    const auto sameReplyOnly = hist->continuationRows(*boardAfter({Pos(6, 7), Pos(8, 8)}));
+    assert(sameReplyOnly.reply[idx].get() == 1000 && sameReplyOnly.followUp[idx].get() == 0);
+    const auto sameFollowUpOnly = hist->continuationRows(*boardAfter({Pos(7, 7), Pos(6, 8)}));
+    assert(sameFollowUpOnly.reply[idx].get() == 0 && sameFollowUpOnly.followUp[idx].get() == 1000);
+    const auto otherSide = hist->continuationRows(*boardAfter({Pos(0, 0), Pos(7, 7), Pos(8, 8)}));
+    assert(otherSide.reply[idx].get() == 0 && otherSide.followUp[idx].get() == 0);
+}
+
+void orderingBonus_withContinuation_addsBothRowsWithTheHistoryWeight()
+{
+    // Arrange: freestyle weights are 265 (quiet) and 492 (attack), scale 65536
+    const Pos  move  = Pos(9, 9);
+    const auto board = boardAfter({Pos(7, 7), Pos(8, 8)});
+    auto       hist  = clearedHistory();
+
+    // Act
+    hist->update(*board, move, Search::HIST_QUIET, 1000);
+    const auto rows = hist->continuationRows(*board);
+
+    // Assert: 1000 * 265 / 65536 = 4, 2000 * 265 / 65536 = 8, 2000 * 492 / 65536 = 15
+    assert(hist->orderingBonus(BLACK, move, Search::HIST_QUIET, rows) == 4 + 8);
+    assert(hist->orderingBonus(BLACK, move, Search::HIST_ATTACK, rows) == 0 + 15);
+    assert((*hist)[BLACK][move][Search::HIST_QUIET] == 1000 && "reductions read raw history only");
+}
+
+void continuationRows_passOrMissingMove_staysZero()
+{
+    // Arrange: no previous move, one previous move, and a pass as the last move
+    const Pos  move      = Pos(9, 9);
+    const int  idx       = move.moveIndex();
+    const auto empty     = boardAfter({});
+    const auto single    = boardAfter({Pos(7, 7)});
+    const auto afterPass = boardAfter({Pos(7, 7), Pos::PASS});
+    auto       hist      = clearedHistory();
+
+    // Act
+    for (const auto *board : {empty.get(), single.get(), afterPass.get()})
+        hist->update(*board, move, Search::HIST_QUIET, 1000);
+
+    // Assert
+    assert(hist->continuationRows(*empty).reply[idx].get() == 0);
+    assert(hist->continuationRows(*empty).followUp[idx].get() == 0);
+    assert(hist->continuationRows(*single).reply[idx].get() == 1000);
+    assert(hist->continuationRows(*single).followUp[idx].get() == 0);
+    assert(hist->continuationRows(*afterPass).reply[idx].get() == 0);
+    assert(hist->continuationRows(*afterPass).followUp[idx].get() == 1000);
+}
+
+void mainHistoryClear_afterUpdate_resetsContinuationRows()
+{
+    const Pos  move  = Pos(9, 9);
+    const auto board = boardAfter({Pos(7, 7), Pos(8, 8)});
+    auto       hist  = clearedHistory();
+    hist->update(*board, move, Search::HIST_QUIET, 1000);
+
+    hist->clear(FREESTYLE);
+
+    const auto rows = hist->continuationRows(*board);
+    assert(rows.reply[move.moveIndex()].get() == 0 && rows.followUp[move.moveIndex()].get() == 0);
+    assert(hist->orderingBonus(BLACK, move, Search::HIST_QUIET, rows) == 0);
 }
 
 }  // namespace
@@ -1437,4 +1534,10 @@ void runMoveSortTests()
     RUN_TEST(radixSortByScore_unsortedAndDuplicatePosList_fallsBackToFourPassAndMatchesReference);
     RUN_TEST(movePicker_evaluatorMainLazyRemainder_emitsExactSameSequenceAsEagerSort);
     RUN_TEST(generateClassicalMain_withAndWithoutPolicyCrossAndHistory_matchesReferencePicker);
+
+    std::printf("\n== Two-ply continuation history ==\n");
+    RUN_TEST(continuationRows_afterUpdate_splitByEachOfTheLastTwoMoves);
+    RUN_TEST(orderingBonus_withContinuation_addsBothRowsWithTheHistoryWeight);
+    RUN_TEST(continuationRows_passOrMissingMove_staysZero);
+    RUN_TEST(mainHistoryClear_afterUpdate_resetsContinuationRows);
 }

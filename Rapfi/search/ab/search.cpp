@@ -306,7 +306,12 @@ Value search(Board       &board,
 template <Rule Rule, NodeType NT>
 Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth = 0.0f);
 template <Rule Rule, NodeType NT>
-Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth = 0.0f);
+Value vcfdefend(Board       &board,
+                SearchStack *ss,
+                Value        alpha,
+                Value        beta,
+                Depth        depth        = 0.0f,
+                bool         counterCheck = false);
 
 }  // namespace
 
@@ -1534,12 +1539,15 @@ Value search(Board       &board,
 
     // Step 8. Futility pruning: child node (~121 elo)
     if (!PvNode && !oppo4 && eval < VALUE_MATE_IN_MAX_PLY  // Do not return unproven wins
-        && beta > VALUE_MATED_IN_MAX_PLY                   // Confirm non-losing move exists
-        && eval - futilityMargin<Rule>(depth - 1, cutNode && !ttHit, improvement > 0) >= beta
-        && trustsFutility(board.p4Count(oppo, C_BLOCK4_FLEX3),
-                          (ss - 2)->moveP4[self],
-                          (ss - 4)->moveP4[self]))
-        return eval;
+        && beta > VALUE_MATED_IN_MAX_PLY) {                // Confirm non-losing move exists
+        const Value futilityValue =
+            eval - futilityMargin<Rule>(depth - 1, cutNode && !ttHit, improvement > 0);
+        if (futilityValue >= beta
+            && trustsFutility(board.p4Count(oppo, C_BLOCK4_FLEX3),
+                              (ss - 2)->moveP4[self],
+                              (ss - 4)->moveP4[self]))
+            return futilityValue;
+    }
 
     // Step 9. Null move pruning (~3 elo)
     if (!PvNode && !oppo4 && !skipMove && eval >= beta
@@ -2233,7 +2241,7 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
     assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
     assert(depth <= 0.0f);
-    assert(0 <= ss->ply && ss->ply < MAX_PLY);
+    assert(0 <= ss->ply && ss->ply <= MAX_PLY);
 
     // Step 1. Initialize node
     SearchThread *thisThread = board.thisThread();
@@ -2350,6 +2358,12 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
                      Pos::NONE,
                      (int)DEPTH_NONE,
                      ss->ply);
+
+        // Temper a static cutoff for the caller while keeping the full TT lower bound.
+        // (The VC4 attacker's start value is a mated score, so it never clears this beta.)
+        if (!PvNode && (!ttHit || ttValue == VALUE_NONE) && beta > VALUE_MATED_IN_MAX_PLY
+            && bestValue < VALUE_MATE_IN_MAX_PLY)
+            return Value(int(beta) + (int(bestValue) - int(beta)) / 2);
 
         return bestValue;
     }
@@ -2499,7 +2513,12 @@ Value vcfsearch(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
 
 /// The search function for defend node in VCF search.
 template <Rule Rule, NodeType NT>
-Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth depth)
+Value vcfdefend(Board       &board,
+                SearchStack *ss,
+                Value        alpha,
+                Value        beta,
+                Depth        depth,
+                bool         counterCheck)
 {
     constexpr bool PvNode = NT == PV || NT == Root;
 
@@ -2507,12 +2526,20 @@ Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
     assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
     assert(depth <= 0.0f);
-    assert(0 <= ss->ply && ss->ply < MAX_PLY);
+    assert(0 <= ss->ply && ss->ply <= MAX_PLY);
 
     // Step 1. Initialize node
     SearchThread        *thisThread = board.thisThread();
     const SearchOptions &options    = thisThread->options();
     thisThread->incrementNodes();
+
+    // Poll at the same node as the attack search this forced reply replaces.
+    if (counterCheck) {
+        if (thisThread->isMainThread())
+            thisThread->engine.ctx.checkExit();
+        if (thisThread->engine.isTerminating())
+            return VALUE_NONE;
+    }
 
     Color    self = board.sideToMove(), oppo = ~self;
     uint16_t oppo5 = board.p4Count(oppo, A_FIVE);  // opponent five
@@ -2544,10 +2571,25 @@ Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
 
     // Step 3. Search the only defence move
     Pos move = board.stateInfo().lastPattern4(oppo, A_FIVE);
-    assert(board.pattern4(move, oppo) == A_FIVE);
+    if (UNLIKELY(!board.isInBoard(move) || board.get(move) != EMPTY
+                 || board.pattern4(move, oppo) != A_FIVE)) {
+        // An older winning point can survive after the most recent one disappears.
+        FOR_EVERY_EMPTY_POS(&board, pos)
+        {
+            if (board.pattern4(pos, oppo) == A_FIVE) {
+                move = pos;
+                break;
+            }
+        }
+    }
+    assert(board.isInBoard(move) && board.get(move) == EMPTY
+           && board.pattern4(move, oppo) == A_FIVE);
 
     // For renju, if black's defence move is a forbidden point, black loses in two steps.
     if (Rule == Rule::RENJU && self == BLACK && board.checkForbiddenPoint(move)) {
+        // Do not return mate that longer than maxMoves option
+        if (board.nonPassMoveCount() + 2 > options.maxMoves)
+            return getDrawValue(board, options, ss->ply);
         value = mated_in(ss->ply + 2);
     }
     else {
@@ -2563,11 +2605,24 @@ Value vcfdefend(Board &board, SearchStack *ss, Value alpha, Value beta, Depth de
         TT.prefetch(board.zobristKeyAfter(move) ^ Vcn::hashXor(options, ss->vcnLevel));
         board.move<Rule>(move);
 
-        // Call attack-side vcf search
-        // Note that we do not reduce depth for vcf defence move.
-        value = -vcfsearch<Rule, NT>(board, ss + 1, -beta, -alpha, depth);
+        // A block can give check in return. Resolve the forced reply before standing pat.
+        // Keep the VCF depth unchanged for each mandatory defense.
+        // The VC4 (or VC5) attacker is the exception: vcfsearch never lets them stand pat, and it
+        // scores a forced block that is not a four as the loss it is. Replying here instead would
+        // hand the move to the defender, whose stand pat turns that proven loss into an eval.
+        const bool vcfOnlyReply = options.vcnMode.enabled() && oppo == options.vcnMode.attacker
+                                  && ss->vcnLevel >= VCNLevel::VC4;
+        if (!vcfOnlyReply && board.p4Count(self, A_FIVE) == 1 && !board.p4Count(oppo, A_FIVE))
+            value = vcfdefend<Rule, NT>(board, ss + 1, -beta, -alpha, depth, true);
+        else
+            value = vcfsearch<Rule, NT>(board, ss + 1, -beta, -alpha, depth);
 
         board.undo<Rule>();
+
+        // Check if a stop occurred, we discard search result by returning none value
+        if (value == VALUE_NONE || thisThread->engine.isTerminating())
+            return VALUE_NONE;
+        value = -value;
 
         // Update pv in PV node
         if (PvNode)

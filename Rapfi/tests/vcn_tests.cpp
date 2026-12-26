@@ -34,6 +34,7 @@
 #include "../search/searchthread.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <memory>
 #include <string>
@@ -140,6 +141,61 @@ std::vector<Pos> doubleThreeAfterForcedBlockPosition()
                       Pos(0, 0),
                       Pos(14, 0),
                       Pos(0, 14)});
+}
+
+// Black to move, with two separate three-in-a-row groups, each closed on the left: row 2 and
+// row 7. White's block of a row 7 four at (7,7) completes four white stones on column 7 (closed
+// at (7,11)), so black must answer at (7,6), which is not a four. Black has no VCF.
+std::vector<Pos> counterFourInsideVcfPosition()
+{
+    return alternate({Pos(3, 2),
+                      Pos(4, 2),
+                      Pos(5, 2),
+                      Pos(3, 7),
+                      Pos(4, 7),
+                      Pos(5, 7),
+                      Pos(7, 11)},
+                     {Pos(2, 2),
+                      Pos(2, 7),
+                      Pos(7, 8),
+                      Pos(7, 9),
+                      Pos(7, 10),
+                      Pos(14, 0),
+                      Pos(0, 14)});
+}
+
+// Black to move. White has two open threes (rows 2 and 12), so every quiet black move loses. Black
+// can only play a four on row 7, at (6,7) or (7,7); white's block on the other cell completes four
+// white stones on its column (closed at row 11), black must answer at (7,6) or (6,6), and white
+// still wins.
+std::vector<Pos> counterCheckLosesPosition()
+{
+    return alternate({Pos(3, 7),
+                      Pos(4, 7),
+                      Pos(5, 7),
+                      Pos(7, 11),
+                      Pos(6, 11),
+                      Pos(0, 0),
+                      Pos(14, 14),
+                      Pos(14, 0),
+                      Pos(0, 4),
+                      Pos(14, 7),
+                      Pos(14, 10),
+                      Pos(0, 9),
+                      Pos(8, 14)},
+                     {Pos(2, 7),
+                      Pos(7, 8),
+                      Pos(7, 9),
+                      Pos(7, 10),
+                      Pos(6, 8),
+                      Pos(6, 9),
+                      Pos(6, 10),
+                      Pos(10, 2),
+                      Pos(11, 2),
+                      Pos(12, 2),
+                      Pos(2, 12),
+                      Pos(3, 12),
+                      Pos(4, 12)});
 }
 
 std::vector<Pos> drain(MovePicker &mp)
@@ -660,6 +716,55 @@ void vcnSearch_vc4_doubleThreeAfterForcedBlock_attackerLoses()
     assert(v < VALUE_MATED_IN_MAX_PLY);
 }
 
+void vcnSearch_vc4_counterFourInsideVcf_attackerLoses()
+{
+    // Arrange: check the fixture along the row 2 four, then the row 7 four
+    auto board = makeBoard(FREESTYLE, counterFourInsideVcfPosition());
+    for (Pos p : {Pos(6, 2), Pos(7, 2), Pos(6, 7), Pos(7, 7)})
+        board->move(FREESTYLE, p);
+    assert(board->p4Count(WHITE, A_FIVE) == 1 && board->p4Count(BLACK, A_FIVE) == 0
+           && "fixture: white's block is a four");
+    board->move(FREESTYLE, Pos(7, 6));
+    assert(board->p4Count(BLACK, A_FIVE) == 0 && "fixture: black's forced block is not a four");
+
+    // Act + Assert: the VC4 attacker's non-four block is a proven loss, never an
+    // eval from the defender's stand pat. (Depth 1 is left out: a quiet root move ends there in an
+    // ordinary eval, before the defender gets to pass.)
+    for (int depth = 2; depth <= 6; depth++) {
+        resetProtocolState(FREESTYLE, counterFourInsideVcfPosition());
+        GP::options.maxDepth = depth;
+        assert(runVcn(4) < VALUE_MATED_IN_MAX_PLY);
+    }
+}
+
+void vcfDefend_blockGivesCounterCheck_forcedReplyResolvedAtDepthOne()
+{
+    // Arrange
+    for (auto [four, block, reply] : {std::array {Pos(6, 7), Pos(7, 7), Pos(7, 6)},
+                                      std::array {Pos(7, 7), Pos(6, 7), Pos(6, 6)}}) {
+        auto board = makeBoard(FREESTYLE, counterCheckLosesPosition());
+        board->move(FREESTYLE, four);
+        board->move(FREESTYLE, block);
+        assert(board->p4Count(WHITE, A_FIVE) == 1 && board->p4Count(BLACK, A_FIVE) == 0
+               && "fixture: white's block is a four");
+        board->move(FREESTYLE, reply);
+        assert(board->p4Count(BLACK, A_FIVE) == 0 && board->p4Count(WHITE, B_FLEX4) > 0
+               && "fixture: white wins after black's reply");
+    }
+    resetProtocolState(FREESTYLE, counterCheckLosesPosition());
+    GP::options.maxDepth = 1;
+
+    // Act
+    {
+        ScopedCoutCapture cap;
+        Search::Engine.startThinking(*GP::board, GP::options);
+        Search::Engine.waitForIdle();
+    }
+
+    // Assert: black may not stand pat while white threatens five
+    assert(Search::Engine.main()->rootMoves[0].value < VALUE_MATED_IN_MAX_PLY);
+}
+
 void vcnSearch_vc3_doubleThreeAfterForcedBlock_attackerWins()
 {
     // Arrange
@@ -902,6 +1007,8 @@ void runVcnTests()
     RUN_TEST(quickWinCheck_fourThreeBlockIsOpponentFlexFour_noWin);
     RUN_TEST(quickWinCheck_flexFour_vcfOnly_stillWin);
     RUN_TEST(vcnSearch_vc4_doubleThreeAfterForcedBlock_attackerLoses);
+    RUN_TEST(vcnSearch_vc4_counterFourInsideVcf_attackerLoses);
+    RUN_TEST(vcfDefend_blockGivesCounterCheck_forcedReplyResolvedAtDepthOne);
     RUN_TEST(vcnSearch_vc3_doubleThreeAfterForcedBlock_attackerWins);
     RUN_TEST(vcnSearch_vc3_forcedRootMoveWithTimeLimit_winFound);
     RUN_TEST(vcnSearch_vc2_openThreeAttacker_findsMate);
