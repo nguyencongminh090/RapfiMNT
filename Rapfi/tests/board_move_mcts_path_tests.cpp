@@ -34,6 +34,7 @@
 #include "../core/random.h"
 #include "../core/types.h"
 #include "../eval/evaluator.h"
+#include "../eval/scoretables.h"
 #include "../game/board.h"
 #include "../game/pattern.h"
 #include "../search/mcts/node.h"
@@ -42,6 +43,10 @@
 #include "../search/searchengine.h"
 #include "../search/searchthread.h"
 #include "../search/vcn.h"
+
+#ifdef USE_AVX512
+    #include "../game/linebatch.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -605,6 +610,158 @@ void boardMove_tacticalTieLastPattern4_preservesExactScanOrder()
     assert(b.stateInfo().lastPattern4(BLACK, A_FIVE) == Pos(8, 7));
 }
 
+#ifdef USE_AVX512
+template <Rule R>
+void checkEveryLineIndex()
+{
+    constexpr int        L = PatternConfig::HalfLineLen<R>;
+    constexpr int        N = 1 << (2 * L);
+    alignas(64) uint32_t keys[16], indices[16], patterns[16];
+    int                  used = 0, count = 0;
+    for (int lo = 0; lo < N; ++lo) {
+        if (PatternConfig::detail::denseHalfCode<L, false>(lo) < 0)
+            continue;
+        for (int hi = 0; hi < N; ++hi) {
+            if (PatternConfig::detail::denseHalfCode<L, true>(hi) < 0)
+                continue;
+            keys[used++] = lo | (3u << (2 * L)) | (hi << (2 * L + 2)) | (~0u << (4 * L + 2));
+            if (used == 16 || count + used == PatternConfig::DenseKeyCnt<R>) {
+                std::fill(keys + used, keys + 16, keys[0]);
+                const auto windows = _mm512_load_si512(keys);
+                _mm512_store_si512(indices, PatternConfig::denseKeys<R>(windows));
+                _mm512_store_si512(patterns, PatternConfig::lookupPatterns<R>(windows));
+                for (int i = 0; i < used; ++i) {
+                    assert(indices[i] == PatternConfig::denseKey<R>(keys[i]));
+                    const Pattern2x scalar = PatternConfig::lookupPattern<R>(keys[i]);
+                    assert(patterns[i] == (scalar.patBlack | (scalar.patWhite << 4)));
+                }
+                count += used;
+                used = 0;
+            }
+        }
+    }
+    assert(count == PatternConfig::DenseKeyCnt<R>);
+}
+
+void patternCodeIndices_distinctNibbles_matchScalarExtraction()
+{
+    PRNG                 rng(0x77de555f);
+    alignas(64) uint32_t rows[16], indices[16];
+    for (int i = 0; i < 256; ++i) {
+        for (auto &row : rows)
+            row = uint32_t(rng());
+
+        _mm512_store_si512(indices, PatternConfig::patternCodeIndices(_mm512_load_si512(rows)));
+
+        for (int lane = 0; lane < 16; ++lane) {
+            uint32_t black = 0, white = 0;
+            for (int d = 0; d < 4; ++d) {
+                const uint32_t byte = rows[lane] >> (d * 8);
+                black |= (byte & 15) << (d * 4);
+                white |= ((byte >> 4) & 15) << (d * 4);
+            }
+            assert(indices[lane] == (black | (white << 16)));
+        }
+    }
+}
+
+void denseKeysAndLookupPatterns_allLegalWindows_matchScalarLookup()
+{
+    checkEveryLineIndex<FREESTYLE>();
+    checkEveryLineIndex<STANDARD>();
+    checkEveryLineIndex<RENJU>();
+}
+#endif
+
+template <Rule R>
+void checkBoardUpdates(int size)
+{
+    Board board(size, CandidateRange::SQUARE3_LINE4);
+    board.newGame<R>();
+    auto moves = generateDeterministicRandomMoves(size, size * size, 0x847acc1 + size);
+    for (Pos move : moves) {
+        StateInfo expected = board.stateInfo();
+
+        board.move<R>(move);
+
+        Value total = VALUE_ZERO;
+        FOR_EVERY_EMPTY_POS(&board, pos)
+        {
+            for (int dir = 0; dir < 4; ++dir) {
+                auto line = PatternConfig::lookupPattern<R>(board.getKeyAt<R>(pos, dir));
+                assert(board.pattern(pos, BLACK, dir) == line.patBlack);
+                assert(board.pattern(pos, WHITE, dir) == line.patWhite);
+            }
+            total += Evaluation::getValueBlack(R, board.pcode<BLACK>(pos), board.pcode<WHITE>(pos));
+        }
+        assert(board.stateInfo().valueBlack == total);
+        assertPattern4MatchesFullPcodeTable<R>(board);
+
+        constexpr int L = PatternConfig::HalfLineLen<R>;
+        for (int i = -L; i <= L; ++i)
+            for (Direction dir : DIRECTION) {
+                Pos p = move + dir * i;
+                if (board.isEmpty(p))
+                    for (Color c : {BLACK, WHITE})
+                        expected.setLastPattern4(c, board.pattern4(p, c), p);
+            }
+        for (Color c : {BLACK, WHITE})
+            for (Pattern4 pat : {C_BLOCK4_FLEX3, B_FLEX4, A_FIVE})
+                assert(board.stateInfo().lastPattern4(c, pat) == expected.lastPattern4(c, pat));
+    }
+}
+
+void boardMove_fullGamesAtBoardLimits_matchScalarWindowsAndEvaluation()
+{
+    for (int size : {1, 5, 15, MAX_BOARD_SIZE}) {
+        checkBoardUpdates<FREESTYLE>(size);
+        checkBoardUpdates<STANDARD>(size);
+        checkBoardUpdates<RENJU>(size);
+    }
+}
+
+void boardUndo_occupiedNeighboursOnEveryLine_restoresFrozenPatterns()
+{
+    Board board(MAX_BOARD_SIZE, CandidateRange::SQUARE3_LINE4);
+    board.newGame<RENJU>();
+    const Pos center(10, 10);
+    for (Direction dir : DIRECTION)
+        for (int i : {-5, -2, 1, 4})
+            board.move<RENJU>(center + dir * i);
+    const auto before = BoardSnapshot::capture(board);
+
+    board.move<RENJU>(center);
+    board.undo<RENJU>();
+
+    const auto after = BoardSnapshot::capture(board);
+    assert(BoardSnapshot::matchesIgnoringValueBlack(before, after));
+    assert(before.valueBlack == after.valueBlack);
+}
+
+void boardMove_unchangedWinningNeighbour_refreshesLastFive()
+{
+    Board board(15, CandidateRange::SQUARE3_LINE4);
+    board.newGame<FREESTYLE>();
+    // Block both colours between the left endpoint and the later vertical move.
+    board.move<FREESTYLE>(Pos(4, 6));
+    board.move<FREESTYLE>(Pos(4, 5));
+    // Black has two winning endpoints. The last horizontal scan visited the right one last.
+    for (int x = 5; x <= 8; ++x) {
+        board.move<FREESTYLE>(Pos(x, 7));
+        board.move<FREESTYLE>(Pos(x, 0));
+    }
+    const Pos left(4, 7);
+    assert(board.stateInfo().lastPattern4(BLACK, A_FIVE) == Pos(9, 7));
+    const auto oldBlack = board.pattern(left, BLACK, 1);
+    const auto oldWhite = board.pattern(left, WHITE, 1);
+
+    board.move<FREESTYLE>(Pos(4, 3));
+
+    assert(board.pattern(left, BLACK, 1) == oldBlack);
+    assert(board.pattern(left, WHITE, 1) == oldWhite);
+    assert(board.stateInfo().lastPattern4(BLACK, A_FIVE) == left);
+}
+
 // ----------------------------------------------------------------------------------------------
 // Test 5: mctsChildNodeKey incremental XOR matches materialized mctsNodeKey
 
@@ -978,6 +1135,13 @@ void runBoardMoveMctsPathTests()
     RUN_TEST(boardMove_noEvalUnchangedSingleColor_matchesFullPcodeLookup);
     RUN_TEST(boardMove_passWithEvaluatorOnly_invokesAfterPassAndAfterUndoPass);
     RUN_TEST(boardMove_tacticalTieLastPattern4_preservesExactScanOrder);
+#ifdef USE_AVX512
+    RUN_TEST(denseKeysAndLookupPatterns_allLegalWindows_matchScalarLookup);
+    RUN_TEST(patternCodeIndices_distinctNibbles_matchScalarExtraction);
+#endif
+    RUN_TEST(boardMove_fullGamesAtBoardLimits_matchScalarWindowsAndEvaluation);
+    RUN_TEST(boardUndo_occupiedNeighboursOnEveryLine_restoresFrozenPatterns);
+    RUN_TEST(boardMove_unchangedWinningNeighbour_refreshesLastFive);
     RUN_TEST(mctsChildNodeKey_incrementalXor_matchesMaterializedBoardKey);
     RUN_TEST(mctsSearchNode_transpositionHit_doesNotMaterializeUnnecessarily);
     RUN_TEST(mctsSearchNode_vcnRootWithPriorPasses_allGraphHashesMatchMctsNodeKey);

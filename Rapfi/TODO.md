@@ -6,12 +6,12 @@ a matching `instruction.md` line when execution guidance exists. See
 
 ## Active
 
-Performance roadmap from [2026-12-17 deep performance research audit](docs/audit/2026-12-17-deep-performance-research.md) (recommended execution order; items 1–8 are 100% bit-identical, no retraining; `mix10` out of scope):
-
-- [SEARCH-18 — Candidate search & shallow `mix9svq` policy/eval pruning experiments](docs/todo/SEARCH-18-shallow-candidate-pruning-experiment.md) — after `EVAL-05`/`PERF-06` land, measure & SPRT-test shallow NonPV candidate-range narrowing (`square3_line4`/`square4` vs `full_board`), MCTS non-root distant-cell policy gating, and depth-scaled `classicalEvalMargin`. Class B, requires SPRT self-play. Open 2026-12-17.
+No open items.
 
 ## Done
 
+- [PERF-08 — Batch board line updates](docs/todo/PERF-08-board-line-batches.md) — done 2026-12-24. AVX-512 PGO cycles vs `496ec1b` fell 12.67% on classical AB, 2.83% on mix9svq AB and 4.27% on Standard MCTS 1T (5 pairs each). All 10 search checks matched, 403/403 AVX-512 and 393/393 AVX2 tests passed.
+- [SEARCH-18 — Candidate search & shallow `mix9svq` policy/eval pruning experiments](docs/todo/SEARCH-18-shallow-candidate-pruning-experiment.md) — closed 2026-12-24 (user), not pursued: no diagnostics or experiments run, no code change.
 - [EVAL-03 — `mix9svq` versioned accumulator with fused convolution and pooling](docs/todo/EVAL-03-mix9svq-inplace-accumulator-overlay.md) — done 2026-12-24. Kept constant-time undo and dropped the journal and leaf overlay. AVX-512 PGO cycles vs `b94de52` fell 12.92% on network AB and 12.15% on Standard MCTS 1T (5 pairs each). 10/10 search checks matched, 398/398 AVX-512 and 390/390 AVX2 tests passed.
 - [EVAL-04 — `mix9svq` value head: AVX-512 fused `starBlock`, multi-slot `group` & `quad` cache, and channel-sorted NNZ skipping](docs/todo/EVAL-04-mix9svq-starblock-avx512-and-caching.md) — AVX-512 shares the fused AVX2 tile kernel (kept, about 1 % per call, engine-level gain within the build noise); sparse `up2`, 2/4-way `group` cache, `quad` cache with `dirtyGroupMask` and `value_l1..3` NNZ measured and rejected. The head is bound by port 0 multiplies. Class B, `mix9svq` only. Done 2026-12-22 — 380/380 tests (5 new), AVX-512 without VNNI 380/380, AVX2 372/372, ASan clean, `BENCH` and 8 MCTS goldens identical; cycles: network AB -0.48 % (-1.38 to +1.34, not shown), MCTS 1T -0.46 % (not shown), classical control -0.89 %.
 - [EVAL-05 — `mix9svq` policy head: register-resident 4-cell batched `evaluatePolicy`, NNZ `policy_l2` & `mapConv`, and AVX-512 `applySoftmax`](docs/todo/EVAL-05-mix9svq-policy-batch-nnz-softmax.md) — 4-cell groups with embedded-broadcast `vpdpwssd` (`evaluatePolicyCells`), vector cell list (`listPolicyCells`), AVX-512 `applySoftmax` that reproduces glibc `expf()` bit for bit; NNZ `policy_l2` (slice 2) and a float-polynomial softmax measured and rejected (gain not shown). Class B, `mix9svq` + softmax. Done 2026-12-22 — 375/375 tests (10 new), AVX2 367/367, ASan clean, `BENCH` and 8 MCTS goldens identical; cycles: network AB **-2.90 %**, MCTS 1T **-4.66 %** / -4.28 % / -4.06 % (Std / Free / Renju), classical unchanged

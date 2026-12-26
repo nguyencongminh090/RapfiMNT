@@ -1,6 +1,6 @@
 # SEARCH-18 — Candidate search & shallow `mix9svq` policy/eval pruning experiments
 
-**Status:** open (2026-12-17)
+**Status:** closed 2026-12-24 (user), not pursued. Recorded 2026-12-17. No diagnostics or experiments run, no code change; the expected gains below were never measured.
 **Class:** B (search / candidate-generation behaviour — **expected to change node count and `BENCH` hash**; MUST be validated by paired SPRT self-play at equal time across Freestyle, Standard, and Renju before enabling by default!).
 
 Audit reference: [`docs/audit/2026-12-17-deep-performance-research.md`](../audit/2026-12-17-deep-performance-research.md) (§4.1, §7).

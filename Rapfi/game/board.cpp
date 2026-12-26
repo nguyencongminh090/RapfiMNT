@@ -27,7 +27,12 @@
 #include "../search/searchthread.h"
 #include "scopedmove.h"
 
+#ifdef USE_AVX512
+    #include "linebatch.h"
+#endif
+
 #include <algorithm>
+#include <cstddef>
 #include <cstring>  // for std::memset
 #include <iomanip>
 #include <simde/x86/avx2.h>
@@ -312,11 +317,18 @@ void Board::move(Pos pos)
     int      f4CountBeforeMove[SIDE_NB] = {p4Count(BLACK, B_FLEX4), p4Count(WHITE, B_FLEX4)};
     int      restoreIdx                 = 0;
 
-    // Placing a stone only changes the line patterns of the cells within L steps of `pos` along
-    // each of the 4 directions. We walk those cells from i=-L to i=+L (skipping i=0, the stone
-    // itself), and instead of recomputing a rotated line key per cell we keep `bitKey[dir]`
-    // pre-aligned to the i=-L cell and shift it one cell (2 bits) per step. Stepping past the
-    // center (i=-1 -> i=+1) skips two cells, hence the doubled increment and shift amount below.
+    auto publish = [&](Pos p, uint8_t oldPair, Pattern4 black, Pattern4 white) {
+        const uint8_t pair = packP4Pair(black, white);
+        histogram          = simde_mm256_add_epi8(
+            histogram,
+            simde_mm256_sub_epi8(patternMatches(oldPair), patternMatches(pair)));
+        pattern4x2[p] = pair;
+        st.setLastPattern4(BLACK, black, p);
+        st.setLastPattern4(WHITE, white, p);
+    };
+
+    // Only the four lines within L steps of pos can change. Align the first
+    // window on each line to the cell at offset -L, with two bits per step.
     constexpr int L         = PatternConfig::HalfLineLen<R>;
     int           x         = pos.x() + BOARD_BOUNDARY;
     int           y         = pos.y() + BOARD_BOUNDARY;
@@ -327,12 +339,133 @@ void Board::move(Pos pos)
         rotr(bitKey3[FULL_BOARD_SIZE - 1 - x + y], 2 * (x - 2 * L)),
     };
 
+#ifdef USE_AVX512
+    // One lane per (distance, direction), in the scalar visitation order.
+    // Compress into full-width scratch stores, overlapping only unused lanes.
+    constexpr int Blocks = (2 * L + 3) / 4;
+    static_assert(L == 4 || L == 5);
+    static_assert(8 * L <= MAX_CELL_RESTORES && FULL_BOARD_CELL_COUNT * 4 <= 1u << 16);
+    static_assert(BOARD_BOUNDARY >= 3);  // four-byte gather at an empty cell
+    static_assert(sizeof(CellRestore) == 4 && offsetof(CellRestore, target) == 0
+                  && offsetof(CellRestore, pattern2x) == 2
+                  && offsetof(CellRestore, pattern4Pair) == 3);
+    alignas(64) uint32_t updates[Blocks * 16], oldIndices[Blocks * 16], newIndices[Blocks * 16];
+    int                  numUpdates = 0;
+
+    const auto bits =
+        _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(bitKey)));
+    const auto dirs    = _mm512_broadcast_i32x4(_mm_setr_epi32(0, 1, 2, 3));
+    const auto steps   = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const auto strides = _mm512_broadcast_i32x4(
+        _mm_setr_epi32(DIRECTION[0], DIRECTION[1], DIRECTION[2], DIRECTION[3]));
+    const auto shift  = _mm512_slli_epi32(dirs, 3);
+    const auto byte   = _mm512_set1_epi32(255);
+    const auto center = _mm512_set1_epi32(3 << (2 * L));
+    const auto zero   = _mm512_setzero_si512();
+
+    #if defined(__clang__)
+        #pragma clang loop unroll(full)
+    #elif defined(__GNUC__)
+        #pragma GCC unroll 3
+    #endif
+    for (int block = 0; block < Blocks; ++block) {
+        // Freestyle skips offset zero between blocks. The longer rules
+        // mask the occupied centre and the four lanes beyond offset +5.
+        const int  start   = -L + 4 * block + (L == 4 && block == 1);
+        const auto valid   = __mmask16(start + 3 > L ? 0x0fff : 0xffff);
+        const auto windows = _mm512_srli_epi64(bits, (start + L) * 2);
+        const auto base    = _mm512_permutexvar_epi32(_mm512_slli_epi32(dirs, 1), windows);
+        const auto keys    = _mm512_srlv_epi32(base, _mm512_slli_epi32(steps, 1));
+        const auto empty =
+            _mm512_mask_cmpeq_epi32_mask(valid, _mm512_and_si512(keys, center), center);
+
+        const auto offsets = _mm512_add_epi32(_mm512_set1_epi32(start), steps);
+        const auto cells =
+            _mm512_add_epi32(_mm512_set1_epi32(pos), _mm512_mullo_epi32(offsets, strides));
+        const auto target = _mm512_add_epi32(_mm512_slli_epi32(cells, 2), dirs);
+        const auto row    = _mm512_mask_i32gather_epi32(zero, empty, cells, pattern2xs, 4);
+        const auto oldP2  = _mm512_srlv_epi32(row, shift);
+        const auto oldP4  = _mm512_mask_i32gather_epi32(zero, empty, cells, pattern4x2, 1);
+
+        const auto newP2   = PatternConfig::lookupPatterns<R>(keys);
+        const auto diff    = _mm512_and_si512(_mm512_xor_si512(newP2, oldP2), byte);
+        const auto changed = _mm512_mask_test_epi32_mask(empty, diff, diff);
+        const auto updated = _mm512_xor_si512(row, _mm512_sllv_epi32(diff, shift));
+
+        // An unchanged tactical cell still refreshes lastPattern4 in scan
+        // order. Its value and histogram deltas cancel and undo can skip it.
+        const auto tactical =
+            _mm512_cmpge_epi32_mask(_mm512_and_si512(oldP4, _mm512_set1_epi32(15)),
+                                    _mm512_set1_epi32(C_BLOCK4_FLEX3))
+            | _mm512_cmpge_epi32_mask(_mm512_and_si512(oldP4, _mm512_set1_epi32(240)),
+                                      _mm512_set1_epi32(C_BLOCK4_FLEX3 << 4));
+        const auto keep = __mmask16(changed | (empty & tactical));
+    #ifndef NDEBUG
+        for (int lane = 0; lane < 16; ++lane) {
+            const int offset = start + lane / 4;
+            if (offset > L)
+                break;
+            const Pos p = pos + DIRECTION[lane % 4] * offset;
+            assert(bool(empty & (1u << lane)) == emptyBB.test(p));
+        }
+    #endif
+
+        // Low to high on x86: target, directional pattern, old Pattern4 pair.
+        const auto common = _mm512_or_si512(target, _mm512_slli_epi32(oldP4, 24));
+        const auto journal =
+            _mm512_or_si512(common, _mm512_slli_epi32(_mm512_and_si512(oldP2, byte), 16));
+        const auto update = _mm512_or_si512(common, _mm512_slli_epi32(newP2, 16));
+        _mm512_mask_compressstoreu_epi32(restore.cells + restoreIdx, changed, journal);
+        restoreIdx += _mm_popcnt_u32(changed);
+
+        _mm512_storeu_si512(updates + numUpdates, _mm512_maskz_compress_epi32(keep, update));
+        if constexpr (ComputeClassicalValue)
+            _mm512_storeu_si512(
+                oldIndices + numUpdates,
+                _mm512_maskz_compress_epi32(keep, PatternConfig::patternCodeIndices(row)));
+        _mm512_storeu_si512(
+            newIndices + numUpdates,
+            _mm512_maskz_compress_epi32(keep, PatternConfig::patternCodeIndices(updated)));
+        numUpdates += _mm_popcnt_u32(keep);
+    }
+
+    // Keep the dependent PCODE and EVALS lookups scalar. Only selected
+    // cells reach this loop, and the two colours share the same packed index.
+    const auto lookup = [](const auto &table, uint16_t index) {
+        PatternConfig::PCodeP4 entry;
+        const auto            *bytes = reinterpret_cast<const unsigned char *>(&table);
+        std::memcpy(&entry, bytes + sizeof(entry) * index, sizeof(entry));
+        return entry;
+    };
+    const auto &blackTable = PatternConfig::pcodeTable<R, BLACK>();
+    const auto &whiteTable = PatternConfig::pcodeTable<R, WHITE>();
+    auto       *lineBytes  = reinterpret_cast<unsigned char *>(&pattern2xs);
+    for (int n = 0; n < numUpdates; ++n) {
+        const uint16_t target = uint16_t(updates[n]);
+        const Pos      posi {int16_t(target >> 2)};
+        lineBytes[target] = uint8_t(updates[n] >> 16);
+        const auto black  = lookup(blackTable, uint16_t(newIndices[n]));
+        const auto white  = lookup(whiteTable, uint16_t(newIndices[n] >> 16));
+        if constexpr (ComputeClassicalValue) {
+            const auto oldBlack = lookup(blackTable, uint16_t(oldIndices[n]));
+            const auto oldWhite = lookup(whiteTable, uint16_t(oldIndices[n] >> 16));
+            deltaValueBlack += Evaluation::getValueBlack(R, black.pcode(), white.pcode())
+                               - Evaluation::getValueBlack(R, oldBlack.pcode(), oldWhite.pcode());
+        }
+        // AB training leaves the MCTS-only instantiation cold. Keep the
+        // running histogram in a register across these updates too.
+    #if __has_cpp_attribute(clang::always_inline)
+        [[clang::always_inline]]
+    #endif
+        publish(posi, uint8_t(updates[n] >> 24), black.pattern4(), white.pattern4());
+    }
+#else
     for (int i = -L; i <= L; i += 1 + (i == -1)) {
-#if defined(__clang__)
-    #pragma clang loop unroll_count(4)
-#elif defined(__GNUC__)
-    #pragma GCC unroll 4
-#endif
+    #if defined(__clang__)
+        #pragma clang loop unroll_count(4)
+    #elif defined(__GNUC__)
+        #pragma GCC unroll 4
+    #endif
         for (int dir = 0; dir < 4; dir++) {
             Pos posi = pos + DIRECTION[dir] * i;
             // Current cell's 2-bit occupancy code sits at bit offset 2L of the pre-rotated
@@ -363,7 +496,7 @@ void Board::move(Pos pos)
             restore.cells[restoreIdx++] = {uint16_t(int(posi) * 4 + dir), oldP2x, p4Pair};
 
             Pattern4 p4Black, p4White;
-#ifdef USE_BMI2
+    #ifdef USE_BMI2
             // Load the 4-byte pattern2xs row BEFORE writing p2x[dir] to avoid a store-to-load
             // forwarding stall. PCODE and PCODERenjuBlack are order-independent across the four
             // directions, so two PEXTs extract both colors' 16-bit flat indices directly.
@@ -406,7 +539,7 @@ void Board::move(Pos pos)
                 p4Black = flatBlack[_pext_u32(newRow, 0x0F0F0F0Fu)].pattern4();
                 p4White = flatWhite[_pext_u32(newRow, 0xF0F0F0F0u)].pattern4();
             }
-#else
+    #else
             p2x[dir] = newP2x;
 
             // PCODE rows are order-independent, so index them with the changed direction
@@ -436,23 +569,18 @@ void Board::move(Pos pos)
 
             p4Black = cpBlack.pattern4();
             p4White = cpWhite.pattern4();
-#endif
-            const uint8_t newPair = packP4Pair(p4Black, p4White);
-            histogram             = simde_mm256_add_epi8(
-                histogram,
-                simde_mm256_sub_epi8(patternMatches(p4Pair), patternMatches(newPair)));
-            pattern4x2[posi] = newPair;
-
-            st.setLastPattern4(BLACK, p4Black, posi);
-            st.setLastPattern4(WHITE, p4White, posi);
+    #endif
+            publish(posi, p4Pair, p4Black, p4White);
         }
 
+        // Step past the occupied centre when moving from -1 to +1.
         const int shamt = 2 + 2 * (i == -1);
         bitKey[0] >>= shamt;
         bitKey[1] >>= shamt;
         bitKey[2] >>= shamt;
         bitKey[3] >>= shamt;
     }
+#endif
     restore.count = uint8_t(restoreIdx);
 
     // The placed cell is no longer empty: drop its own (now stale) value and p4 contributions
@@ -557,12 +685,15 @@ void Board::undo()
     moveCount--;
     const MoveRestore &restore = moveRestores[moveCount];
     assert(restore.count <= arraySize(restore.cells));
-    for (int i = 0; i < restore.count; ++i) {
+    // The target is already a byte offset into the whole four-direction array.
+    auto     *lineBytes = reinterpret_cast<unsigned char *>(&pattern2xs);
+    const int count     = restore.count;
+    for (int i = 0; i < count; ++i) {
         const CellRestore &cell = restore.cells[i];
         const Pos          posi {int16_t(cell.target >> 2)};
         assert(emptyBB.test(posi));
-        pattern2xs[posi][cell.target & 3] = cell.pattern2x;
-        pattern4x2[posi]                  = cell.pattern4Pair;
+        std::memcpy(lineBytes + cell.target, &cell.pattern2x, sizeof(Pattern2x));
+        pattern4x2[posi] = cell.pattern4Pair;
     }
 
     assert(checkP4(this));
