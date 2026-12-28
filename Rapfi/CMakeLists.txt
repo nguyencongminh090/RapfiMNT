@@ -812,6 +812,12 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
                     "RAPFI_TESTS=$<TARGET_FILE:rapfi_tests>"
                     "RAPFI_ENGINE=$<TARGET_FILE:rapfi>"
                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_paired_match.py")
+            if(UNIX)
+                add_test(NAME momoku_tools
+                    COMMAND "${CMAKE_COMMAND}" -E env
+                        "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                        "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_momoku_tools.py")
+            endif()
         endif()
     endif()
 endif()

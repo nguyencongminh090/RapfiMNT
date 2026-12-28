@@ -10,6 +10,8 @@ No open items.
 
 ## Done
 
+- [TEST-04 — Play matches on a game clock, and Momoku in all three rules](docs/instruction/TEST-04-game-clock-matches.md) — done 2026-12-28 with two limits: Freestyle only (Standard and Renju not run), and stopped by the user at 70 of 100 pairs. Runner qualified: 30 pairs at 10+0.1 without a time loss or failure. RapfiMNT against Momoku 23/61/56, −83.5 Elo [−129.2, −40.4], no nominal coverage. [Results](docs/notes/2026-12-28-test04-game-clock-results.md).
+- [TEST-03 — Play RapfiMNT against the Momoku engine](docs/instruction/TEST-03-momoku-match.md) — done 2026-12-27. `scripts/momoku_match.sh` and `scripts/momoku_report.py`.
 - [TEST-02 — Run replayable color-paired matches and SPRT](docs/instruction/TEST-02-paired-sprt.md) — done 2026-12-26. 6/6 real games replayed across all three rules. 52 Python and 436 C++ tests passed, 10/10 search checks matched.
 - [TEST-01 — Import and validate Momoku opening books](docs/instruction/TEST-01-opening-books.md) — done 2026-12-26. All 15,360 positions passed, 19 Python and 436 C++ tests passed, 10/10 search comparisons identical.
 - [PERF-08 — Batch board line updates](docs/instruction/PERF-08-board-line-batches.md) — done 2026-12-24. AVX-512 PGO cycles vs `496ec1b` fell 12.67% on classical AB, 2.83% on mix9svq AB and 4.27% on Standard MCTS 1T (5 pairs each). All 10 search checks matched, 403/403 AVX-512 and 393/393 AVX2 tests passed.

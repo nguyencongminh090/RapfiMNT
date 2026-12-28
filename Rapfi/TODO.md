@@ -10,6 +10,8 @@ No open items.
 
 ## Done
 
+- [TEST-04 — Play matches on a game clock, and Momoku in all three rules](docs/todo/TEST-04-game-clock-matches.md) — done 2026-12-28 with two limits: Freestyle only (Standard and Renju not run), and stopped by the user at 70 of 100 pairs. Runner qualified: 30 pairs at 10+0.1 without a time loss or failure. RapfiMNT against Momoku 23/61/56, −83.5 Elo [−129.2, −40.4], no nominal coverage. [Results](docs/notes/2026-12-28-test04-game-clock-results.md).
+- [TEST-03 — Play RapfiMNT against the Momoku engine](docs/todo/TEST-03-momoku-match.md) — done 2026-12-27, no difference shown. 100 Standard games at 1000 ms: RapfiMNT 20/55/25 (W/D/L), −17.4 ± 40.3 Elo. NPS ratio 1.15 at 1 thread, 1.14 at 8.
 - [TEST-02 — Run replayable color-paired matches and SPRT](docs/todo/TEST-02-paired-sprt.md) — done 2026-12-26. 6/6 real games replayed across all three rules. 52 Python and 436 C++ tests passed, 10/10 search checks matched.
 - [TEST-01 — Import and validate Momoku opening books](docs/todo/TEST-01-opening-books.md) — done 2026-12-26. All 15,360 positions passed, 19 Python and 436 C++ tests passed, 10/10 search comparisons identical.
 - [SEARCH-20 — Port four upstream alpha-beta changes](docs/todo/SEARCH-20-upstream-ab-ports.md) — `ab6146b`, `74e720d`, `844c07f`, `27bdc56`. Class B. Done 2026-12-26: 418/418 tests, `BENCH` `13847260 / faff749a` and `3640842 / d0c6a886`; with SEARCH-19 +14.3 Elo, nominal [+2.3, +26.3], on Standard at 0.25 s (658 games, stopped early).

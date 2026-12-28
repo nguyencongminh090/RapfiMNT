@@ -90,13 +90,18 @@ with `--nodes 10000`. A diagnostic decision carries no strength claim.
   Keep the database disabled and model files under the config directory with
   relative paths. The runner copies the engines, configs and weights into
   temporary directories, sets brief output and raw coordinates, starts fresh
-  processes per leg, disables pondering and uses one thread per player.
+  processes per leg and disables pondering. `--threads` sets search threads
+  per player (default 1, range 1–256). `--workers` sets concurrent pairs.
+  Replay accepts the original one-thread plans.
 - The clock covers sending BOARD through receiving the move, measured in
   microseconds. The engine receives `TIMEOUT_TURN` in ms with no match limit.
   The hard wall deadline adds `--grace-ms` (default 100) on every turn,
   including the first, which can load networks. `--timeout-ms` (default
   60000) limits START, ABOUT and fixed-node replies. ABOUT separates replies
   and catches extra moves outside the clock. `--memory-mb` defaults to 128 MiB.
+- `--clock-ms B --inc-ms I` plays on a game clock instead (TEST-04). There `--grace-ms`
+  defaults to 0 and a late move is a time loss, not a failure. See the
+  [TEST-04 commands](TEST-04-game-clock-matches.md#run-and-replay).
 - The checker applies Rapfi's rule-specific five and forbidden-point tests.
   A win takes precedence on the draw ply. A full board, no legal Black move
   or reaching `--draw-ply` (default 225, including opening stones) draws.

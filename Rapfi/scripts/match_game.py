@@ -2,8 +2,11 @@
 # Copyright (C) 2024-2026 Momoku contributors
 # Pair handling adapted 2026-12-26 for Rapfi from Momoku's
 # scripts/momoku_tune.py (ec762459). GPL v3, without warranty. See ../../Copying.txt.
+# Game clock added 2026-12-28 (TEST-04), adapted from the clock branch of
+# play_single_game and the clock replay of audit_match_dir in the same file.
 """Play one pair with fresh engines per leg. Adjudicate only by board and ply."""
 
+import re
 import shutil
 import subprocess
 import tempfile
@@ -120,8 +123,41 @@ def outcome(ruling, ply, cap):
     return ("draw", None) if ply == cap else (None, None)
 
 
-def deadline_us(plan):
+def deadline_us(plan, bank_us=None):
+    """Time allowed for one reply. Only game clocks have a bank."""
+    if "clock_ms" in plan:
+        return min(1000 * plan["clock_ms"], bank_us) + 1000 * plan["grace_ms"]
     return 1000 * (plan["turn_ms"] + plan["grace_ms"] if plan["turn_ms"] else plan["timeout_ms"])
+
+
+def elapsed_us(ns):
+    """Round up, so that no fraction of a microsecond is free on a game clock."""
+    return -(-ns // 1000)
+
+
+CLOCK_FIELDS = ("event", "bank_us", "sent_ms", "us", "credit_us", "after_us")
+
+
+def update_balance(plan, bank_us, us):
+    """Account for one turn. Play and replay both decide only from this result.
+
+    event: "move" in time, "late" at or after the deadline, "no balance" when the turn
+    cannot start (`us` is not used then). Only a move in time earns the increment. The
+    actual time is charged, also inside the grace, so the balance can become negative.
+    """
+    if bank_us <= 0:
+        fields = "no balance", bank_us, None, None, 0, bank_us
+    else:
+        late = us >= deadline_us(plan, bank_us)
+        credit = 0 if late else 1000 * plan["inc_ms"]
+        event = "late" if late else "move"
+        fields = event, bank_us, bank_us // 1000, us, credit, bank_us - us + credit
+    return dict(zip(CLOCK_FIELDS, fields, strict=True))
+
+
+def loaded_networks(lines):
+    """The engine's own words on the networks it loaded. Momoku says it at START, Rapfi in a search."""
+    return [line for line in lines if re.search("nnue", line, re.IGNORECASE)]
 
 
 def play_game(pair, candidate, opening, plan, root, judge):
@@ -137,19 +173,39 @@ def play_game(pair, candidate, opening, plan, root, judge):
     }
     engines = {}
     timeout = plan["timeout_ms"] / 1000
-    limit = deadline_us(plan)
+    game_clock = "clock_ms" in plan
+    if game_clock:
+        bank = dict.fromkeys(COLORS, 1000 * plan["clock_ms"])
+        networks = game["networks"] = {color: [] for color in COLORS}
+        wait = timeout  # Longer than any deadline, to tell a late move from a dead engine.
+    else:
+        limit = deadline_us(plan)
+        wait = limit / 1e6
+
+    def spent():
+        ns = time.monotonic_ns() - start
+        return elapsed_us(ns) if game_clock else ns // 1000
 
     def fail(reason, elapsed=None, raw=None):
+        failure = {
+            "engine": side,
+            "color": color,
+            "reason": reason,
+            "phase": phase,
+            "elapsed_us": spent() if elapsed is None else elapsed,
+            "raw": engine.last_reply if raw is None else raw,
+        }
+        if game_clock and phase != "startup":
+            failure |= {"bank_us": bank[color], "sent_ms": bank[color] // 1000}
+        game.update(end="failure", failure=failure)
+        return game
+
+    def flag(turn, raw):
+        winner = COLORS[color == "black"]
         game.update(
-            end="failure",
-            failure={
-                "engine": side,
-                "color": color,
-                "reason": reason,
-                "phase": phase,
-                "elapsed_us": (time.monotonic_ns() - start) // 1000 if elapsed is None else elapsed,
-                "raw": engine.last_reply if raw is None else raw,
-            },
+            end="time_forfeit",
+            winner=winner,
+            forfeit={"engine": side, "color": color, "raw": raw, **turn},
         )
         return game
 
@@ -165,14 +221,24 @@ def play_game(pair, candidate, opening, plan, root, judge):
             start = time.monotonic_ns()
             try:
                 stack.enter_context(engine)
-                engine.send("INFO THREAD_NUM 1")
+                if game_clock:
+                    networks[color] += loaded_networks(engine.last_reply)
+                engine.send(f"INFO THREAD_NUM {plan['threads']}")
                 engine.send("INFO PONDERING 0")
                 engine.send(f"INFO MAX_MEMORY {plan['memory_mb'] << 20}")
-                engine.send("INFO TIMEOUT_MATCH 0")
-                engine.send(f"INFO TIMEOUT_TURN {plan['turn_ms']}")
+                if game_clock:
+                    # Both timeouts reset Rapfi's TIME_LEFT, so they are sent once, before it.
+                    engine.send(f"INFO TIMEOUT_MATCH {plan['clock_ms']}")
+                    engine.send(f"INFO TIMEOUT_TURN {plan['clock_ms']}")
+                    engine.send(f"INFO TIME_INCREMENT {plan['inc_ms']}")
+                else:
+                    engine.send("INFO TIMEOUT_MATCH 0")
+                    engine.send(f"INFO TIMEOUT_TURN {plan['turn_ms']}")
                 engine.send(f"INFO MAX_NODE {plan['nodes']}")
                 # Do not charge engine setup or TT allocation to the first turn.
                 engine.synchronize(timeout)
+                if game_clock:  # Momoku can load again when the rule changes.
+                    networks[color] += loaded_networks(engine.last_reply)
             except (RuntimeError, OSError) as exc:
                 return fail(str(exc))
 
@@ -181,13 +247,19 @@ def play_game(pair, candidate, opening, plan, root, judge):
             color = COLORS[len(moves) % 2]
             side = "candidate" if color == candidate else "base"
             engine = engines[color]
+            if game_clock and bank[color] <= 0:
+                return flag(update_balance(plan, bank[color], None), [])
             start = time.monotonic_ns()
             try:
-                move, lines = engine.search(moves, limit / 1e6)
+                if game_clock:
+                    # Whole milliseconds, rounded down. Both engines take 0 as "move at once".
+                    engine.send(f"INFO TIME_LEFT {bank[color] // 1000}")
+                    start = time.monotonic_ns()
+                move, lines = engine.search(moves, wait)
             except (RuntimeError, OSError, ValueError) as exc:
                 return fail(str(exc))
-            elapsed = (time.monotonic_ns() - start) // 1000
-            if elapsed > limit:
+            elapsed = spent()
+            if not game_clock and elapsed > limit:
                 return fail("deadline exceeded", elapsed)
             # Even a second *legal* move must not leak into the next turn.
             # Synchronization and adjudication are outside the measured turn.
@@ -199,17 +271,53 @@ def play_game(pair, candidate, opening, plan, root, judge):
             moves.append(list(move))
             ruling = judge.check(opening["rule"], moves)
             try:
-                game["end"], game["winner"] = outcome(ruling, len(moves), plan["draw_ply"])
+                end, winner = outcome(ruling, len(moves), plan["draw_ply"])
             except ValueError as exc:
                 moves.pop()  # Rejected attempt is preserved in the raw response.
                 return fail(str(exc), elapsed, lines)
-            game["turns"].append({"us": elapsed, "reply": lines[-1]})
+            turn = {"us": elapsed, "reply": lines[-1]}
+            if game_clock:
+                networks[color] += loaded_networks(lines)
+                turn |= update_balance(plan, bank[color], elapsed)
+                if turn["event"] != "move":  # A legal late move, even one that makes five.
+                    moves.pop()
+                    del turn["reply"]
+                    return flag(turn, lines)
+                bank[color] = turn["after_us"]
+            game["end"], game["winner"] = end, winner
+            game["turns"].append(turn)
     return game
 
 
 def play_opening_pair(pair, opening, plan, root, checker):
     with Referee(checker) as judge:
         return [play_game(pair, c, opening, plan, root, judge) for c in pair["colors"]]
+
+
+def verify_flag(game, plan, bank, judge, rule):
+    """Recompute a time forfeit from the balances of the accepted moves. Returns the winner."""
+    flag, moves = game["forfeit"], game["moves"]
+    color = COLORS[len(moves) % 2]
+    us, raw = flag["us"], flag["raw"]
+    if bank[color] > 0 and (type(us) is not int or us < 0):
+        raise ValueError("invalid time forfeit telemetry")
+    expected = update_balance(plan, bank[color], us)
+    engine = "candidate" if game["candidate"] == color else "base"
+    if expected["event"] == "move" or flag != expected | {
+        "engine": engine,
+        "color": color,
+        "raw": raw,
+    }:
+        raise ValueError("false time forfeit")
+    if expected["event"] == "late":  # The attempt must be a legal move, else it is a failure.
+        reply = MOVE.fullmatch(raw[-1])
+        if not reply:
+            raise ValueError("time forfeit without a reply")
+        attempt = moves + [list(map(int, reply.groups()))]
+        outcome(judge.check(rule, attempt), len(attempt), plan["draw_ply"])
+    elif raw:
+        raise ValueError("time forfeit with a reply but no balance")
+    return COLORS[color == "black"]
 
 
 def verify_game(game, opening, plan, judge):
@@ -219,14 +327,30 @@ def verify_game(game, opening, plan, judge):
     n = len(opening["moves"])
     if moves[:n] != opening["moves"] or game["opening_id"] != opening["id"]:
         raise ValueError("opening mismatch")
-    for move, turn in zip(moves[n:], game["turns"], strict=True):
-        if type(turn["us"]) is not int or not 0 <= turn["us"] <= deadline_us(plan):
+    game_clock = "clock_ms" in plan
+    if game_clock:
+        bank = dict.fromkeys(COLORS, 1000 * plan["clock_ms"])
+    for ply, (move, turn) in enumerate(zip(moves[n:], game["turns"], strict=True), n):
+        if type(turn["us"]) is not int or turn["us"] < 0:
+            raise ValueError("invalid turn clock")
+        if game_clock:
+            color = COLORS[ply % 2]
+            expected = update_balance(plan, bank[color], turn["us"])
+            if expected["event"] != "move" or turn != expected | {"reply": turn["reply"]}:
+                raise ValueError(f"game clock differs at ply {ply + 1}")
+            bank[color] = expected["after_us"]
+        elif turn["us"] > deadline_us(plan):
             raise ValueError("invalid turn clock")
         reply = MOVE.fullmatch(turn["reply"])
         if not reply or list(map(int, reply.groups())) != move:
             raise ValueError("move differs from engine reply")
     rule = opening["rule"]
     end, winner = outcome(judge.check(rule, moves), len(moves), plan["draw_ply"])
+    if "forfeit" in game:
+        if not game_clock or end or "failure" in game:
+            raise ValueError("impossible time forfeit")
+        winner = verify_flag(game, plan, bank, judge, rule)
+        end = "time_forfeit"
     if "failure" in game:
         failure = game["failure"]
         color = failure["color"]
@@ -243,9 +367,13 @@ def verify_game(game, opening, plan, judge):
         elapsed = failure["elapsed_us"]
         if type(elapsed) is not int or elapsed < 0 or not isinstance(raw, list):
             raise ValueError("invalid failure telemetry")
+        if game_clock and failure["phase"] != "startup":
+            left = bank[color]
+            if left <= 0 or (failure["bank_us"], failure["sent_ms"]) != (left, left // 1000):
+                raise ValueError("wrong balance at the failure")
         if failure["phase"] == "move" and raw and MOVE.fullmatch(raw[-1]):
             attempt = list(map(int, raw[-1].split(",")))
-            if elapsed > deadline_us(plan):
+            if not game_clock and elapsed > deadline_us(plan):
                 if failure["reason"] != "deadline exceeded":
                     raise ValueError("missing forfeit")
             else:

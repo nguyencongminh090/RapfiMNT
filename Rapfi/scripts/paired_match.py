@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026 Momoku contributors
 # Scheduling and audit adapted 2026-12-26 for Rapfi from Momoku's
 # scripts/momoku_tune.py (ec762459). GPL v3, without warranty. See ../../Copying.txt.
+# Game clocks added 2026-12-28 (TEST-04).
 """Run or independently replay one TEST-01 book with paired pentanomial SPRT."""
 
 import argparse
@@ -28,12 +29,18 @@ from sprt import compute_pentanomial_sprt
 POLICY = {
     "schema": "rapfi-paired-v1",
     "board_size": 15,
-    "threads": 1,
     "elo_model": "logistic",
     "pseudocount": 0.1,
     "adjudication": "first five, else draw at cap/full/no legal move",
     "failure_policy": "exclude pair, stop, invalidate even on late failures",
 }
+# Only plans with a game clock have these keys. Older plans must keep their bytes and digests.
+CLOCK_POLICY = POLICY | {
+    "schema": "rapfi-game-clock-v1",
+    "clock_policy": "late at min(base, balance) + grace, before any credit; a flag voids the pair",
+}
+CLOCK_KEYS = {"clock_ms", "inc_ms", "clock_policy"}
+UNLIMITED_MS = 2147483647  # TIME_LEFT with this value means no limit.
 
 
 def encode(data):
@@ -94,22 +101,43 @@ def statistics(plan, bins, wins, draws, losses):
     )
 
 
+def validate_clock(plan):
+    """A game clock needs a base, and every balance the engine can be told must be finite."""
+    if any(type(plan[k]) is not int for k in ("clock_ms", "inc_ms", "grace_ms", "timeout_ms")):
+        raise ValueError("game clock times must be whole milliseconds")
+    if plan["clock_ms"] <= 0 or min(plan["inc_ms"], plan["grace_ms"]) < 0:
+        raise ValueError("expected a positive base with nonnegative increment and grace")
+    if plan["turn_ms"] or plan["nodes"]:
+        raise ValueError("a game clock excludes fixed turns and nodes")
+    credits = (plan["draw_ply"] + 1) // 2  # Most moves of one color, whatever the opening.
+    if plan["clock_ms"] + plan["inc_ms"] * credits >= UNLIMITED_MS:
+        raise ValueError(f"balances could reach the unlimited value {UNLIMITED_MS}")
+    if plan["timeout_ms"] <= plan["clock_ms"] + plan["grace_ms"]:
+        raise ValueError("timeout-ms must be longer than base plus grace to see a late reply")
+
+
 def validate_plan(plan, raw, checker, *, preparing=False):
-    if any(plan[k] != v for k, v in POLICY.items()):
+    game_clock = "clock_ms" in plan
+    policy = CLOCK_POLICY if game_clock else POLICY
+    if any(plan[k] != v for k, v in policy.items()) or (not game_clock and CLOCK_KEYS & set(plan)):
         raise ValueError("unknown match policy")
     if (
         sha256(raw).hexdigest() != plan["book_sha256"]
         or sha256(checker.read_bytes()).hexdigest() != plan["checker_sha256"]
     ):
         raise ValueError("book or referee digest mismatch")
+    if game_clock:
+        validate_clock(plan)
     if (
         not 1 <= plan["min_pairs"] <= plan["max_pairs"]
         or plan["workers"] < 1
+        or type(plan["threads"]) is not int
+        or not 1 <= plan["threads"] <= 256
         or plan["timeout_ms"] <= 0
         or plan["memory_mb"] < 10
         or not 1 <= plan["draw_ply"] <= 225
         or min(plan["nodes"], plan["turn_ms"], plan["grace_ms"]) < 0
-        or bool(plan["turn_ms"]) == bool(plan["nodes"])
+        or (not game_clock and bool(plan["turn_ms"]) == bool(plan["nodes"]))
     ):
         raise ValueError("invalid pair limits, resources or clock")
     statistics(plan, [0] * 5, 0, 0, 0)
@@ -140,13 +168,27 @@ class Match:
         self.failures = Counter()
         self.excluded = []
         self.digest = sha256()
+        # Game clocks only. Never part of the strength statistics.
+        self.time_losses = {"prefix": Counter(), "late": Counter()}
+        self.clock_result = {
+            k: dict.fromkeys(("wins", "draws", "losses"), 0) for k in self.time_losses
+        }
 
     def advance(self, index, games):
+        part = "late" if self.stop else "prefix"
         for game in games:
             self.digest.update(encode(game))
             if "failure" in game:
                 f = game["failure"]
                 self.failures[f"{f['engine']}/{f['color']}"] += 1
+                continue
+            if "forfeit" in game:
+                f = game["forfeit"]
+                self.time_losses[part][f"{f['engine']}/{f['color']}"] += 1
+            points = "draws" if game["winner"] is None else "wins"
+            if points == "wins" and game["winner"] != game["candidate"]:
+                points = "losses"
+            self.clock_result[part][points] += 1
         score = score_pair(games)
         if score is None:
             self.excluded.append(index)
@@ -174,7 +216,7 @@ class Match:
         if not self.stop:
             raise ValueError("missing scheduled results")
         source = self.plan["source"]
-        return {
+        report = {
             "plan_sha256": self.plan_id,
             "games_sha256": self.digest.hexdigest(),
             "rule": source["rule"],
@@ -188,12 +230,24 @@ class Match:
             "excluded": self.excluded,
             "failures": dict(self.failures),
         }
+        if "clock_ms" in self.plan:
+            report["mode"] = "game-clock"
+            report["clock"] = {k: self.plan[k] for k in ("clock_ms", "inc_ms", "grace_ms")} | {
+                "time_losses": {k: dict(v) for k, v in self.time_losses.items()},
+                "result": self.clock_result,
+            }
+        return report
 
 
 def run_match(args, root):
     raw = args.book.read_bytes()
+    game_clock = args.clock_ms is not None
+    if args.inc_ms is not None and not game_clock:
+        raise ValueError("an increment needs a game clock")
+    if args.grace_ms is None:
+        args.grace_ms = 0 if game_clock else 100
     plan = dict(
-        POLICY,
+        CLOCK_POLICY if game_clock else POLICY,
         book_sha256=sha256(raw).hexdigest(),
         checker_sha256=sha256(args.checker.read_bytes()).hexdigest(),
         base=freeze_engine(args.base, args.config, root / "base"),
@@ -204,6 +258,7 @@ def run_match(args, root):
     for key in (
         "seed",
         "workers",
+        "threads",
         "nodes",
         "turn_ms",
         "grace_ms",
@@ -218,6 +273,8 @@ def run_match(args, root):
         "beta",
     ):
         plan[key] = getattr(args, key)
+    if game_clock:
+        plan |= {"clock_ms": args.clock_ms, "inc_ms": args.inc_ms or 0}
     openings = validate_plan(plan, raw, args.checker, preparing=True)
     match = Match(plan)
     out = args.output
@@ -318,15 +375,18 @@ def main(argv=None):
         cmd.add_argument("--output", required=True, type=Path, help="match directory")
     for option in ("book", "base", "candidate", "config", "candidate-config"):
         run.add_argument("--" + option, type=Path, required=option != "candidate-config")
+    run.add_argument("--threads", type=int, default=1, help="search threads per engine (1–256)")
     clock = run.add_mutually_exclusive_group(required=True)
     clock.add_argument("--turn-ms", type=int, default=0, help="real time per move")
     clock.add_argument("--nodes", type=int, default=0, help="fixed nodes, diagnostics only")
+    clock.add_argument("--clock-ms", type=int, help="base time of a game clock per player")
+    run.add_argument("--inc-ms", type=int, help="game clock increment per move (default 0)")
+    run.add_argument("--grace-ms", type=int, help="default 100 per turn, 0 on a game clock")
     for option, default in [
         ("seed", 0),
         ("workers", 1),
         ("memory-mb", 128),
         ("timeout-ms", 60000),
-        ("grace-ms", 100),
         ("draw-ply", 225),
         ("min-pairs", 1),
         ("max-pairs", None),
