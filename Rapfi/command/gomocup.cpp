@@ -24,9 +24,13 @@
 #include "../eval/evalconfig.h"
 #include "../eval/evaluator.h"
 #include "../game/board.h"
+#ifdef AB_TUNING
+    #include "../search/ab/tuning.h"
+#endif
 #include "../search/hashtable.h"
 #include "../search/movepick.h"
 #include "../search/opening.h"
+#include "../search/searchconfig.h"
 #include "../search/searcher.h"
 #include "../search/searchthread.h"
 #include "../tuning/tunemap.h"
@@ -41,6 +45,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <unordered_set>
 
 #ifdef MULTI_THREADING
     #include <mutex>
@@ -53,7 +58,9 @@ using namespace Database;
 
 using Command::checkLastMoveIsNotPass;
 using Command::parseLegalCoord;
+using Command::readCoord;
 using Command::readPathFromInput;
+using Command::skipPosition;
 
 namespace Command::GomocupProtocol {
 
@@ -63,6 +70,12 @@ bool                          GUIMode   = false;
 std::atomic_bool              thinking  = false;
 std::atomic_bool              exiting   = false;
 std::optional<CandidateRange> candRange = std::nullopt;
+
+// SEARCH-25, adapted from upstream Rapfi 17e9e7d (2026-12-28).
+// A pending increment can precede setup. A balance belongs to just one dispatch.
+std::optional<Time> pendingIncrement;
+Time                freshBalance  = 0;
+bool                explicitDepth = false;  // Depth options persist across START.
 
 void sendActionAndUpdateBoard(ActionType action, Pos bestMove)
 {
@@ -97,11 +110,21 @@ void sendActionAndUpdateBoard(ActionType action, Pos bestMove)
 }
 
 void think(Board                             &board,
+           std::optional<Time>                playReceived,  // nullopt for analysis
            uint16_t                           multiPV     = 1,
            Search::SearchOptions::BalanceMode balanceMode = Search::SearchOptions::BALANCE_NONE,
            bool                               swapable    = false,
            bool                               disableOpeningQuery = false)
 {
+    if (pendingIncrement) {
+        options.increment = *pendingIncrement;
+        pendingIncrement.reset();
+    }
+    options.gameBalance = playReceived && !swapable && !explicitDepth && !candRange
+                              ? freshBalance
+                              : 0;
+    freshBalance = 0;
+
     options.multiPV             = multiPV;
     options.balanceMode         = balanceMode;
     options.swapable            = swapable;
@@ -122,7 +145,10 @@ void think(Board                             &board,
     }
 
     if (Config::GeneralCfg.reloadConfigEachMove)
-        loadConfig();
+        loadConfig(true, &options, board.size());
+
+    if (!Search::TimeCfg.chargeSetup || explicitDepth || candRange || swapable)
+        playReceived.reset();
 
     thinking = true;
     Search::Engine.startThinking(board, options, false, [startTime = now()]() {
@@ -145,9 +171,10 @@ void think(Board                             &board,
         sendActionAndUpdateBoard(Search::Engine.ctx.resultAction, Search::Engine.ctx.bestMove);
 
         // Subtract used match time
-        Time usedTime = now() - startTime;
-        if (options.timeLimit && options.matchTime > 0)
-            options.timeLeft = std::max(options.timeLeft - usedTime, (Time)0);
+        Time usedTime = now() - Search::Engine.ctx.playOrigin.value_or(startTime);
+        if (options.timeLimit && options.matchTime > 0
+            && options.timeLeft != std::numeric_limits<Time>::max())
+            options.timeLeft = options.timeLeft > usedTime ? options.timeLeft - usedTime : 0;
 
         // Start pondering search if needed. The global board is re-fetched
         // under the lock (it cannot be reallocated while we hold it), and no
@@ -159,7 +186,7 @@ void think(Board                             &board,
         if (Search::Engine.ctx.startPonderAfterThinking && !exiting)
             Search::Engine.startThinking(*GomocupProtocol::board, options, true);
 #endif
-    });
+    }, playReceived);
 }
 
 void setGUIMode()
@@ -172,69 +199,101 @@ void setGUIMode()
         Config::GeneralCfg.messageMode = MsgMode::NORMAL;
 }
 
-/// Set the searcher memory limit to the given budget minus the reserved amount,
-/// flooring the result at the minimal limit of 1 KiB.
-void setSearcherMemoryLimit(size_t maxMemSizeKB, size_t memReservedKB)
+/// True if nothing but blanks is left in `in`, which holds the arguments of one input line.
+bool atLineEnd(std::istream &in)
 {
-    size_t memLimitKB = maxMemSizeKB <= memReservedKB ? 1 : maxMemSizeKB - memReservedKB;
-    Search::Engine.searcher()->setMemoryLimit(memLimitKB);
+    return (in >> std::ws).eof();
 }
 
-void getOption()
+/// Reads the last argument of a line: one integer in [min, max] with nothing after it.
+/// `value` is written on success only.
+template <typename T>
+bool readInteger(std::istream &in,
+                 T            &value,
+                 int64_t       min = std::numeric_limits<T>::min(),
+                 int64_t       max = std::numeric_limits<T>::max())
+{
+    int64_t number;
+    if (!(in >> number) || !atLineEnd(in) || number < min || number > max)
+        return false;
+    value = static_cast<T>(number);
+    return true;
+}
+
+/// INFO handler. A bad value is reported here, once, and leaves the option unchanged.
+void getOption(std::istream &in)
 {
     std::string token, str;
     int64_t     val;
 
-    std::cin >> token;
-
-    if (Tuning::TuneMap::tryReadOption(token, std::cin))
+    if (!(in >> token)) {
+        ERRORL("INFO needs an option name.");
         return;
+    }
+
+    auto reject = [&] { ERRORL("Invalid value for INFO " << token << "."); };
+
+    using TuneResult = Tuning::TuneMap::ReadResult;
+    switch (Tuning::TuneMap::tryReadOption(token, in)) {
+    case TuneResult::Updated: return;
+    case TuneResult::InvalidValue: return reject();
+    case TuneResult::UnknownName: break;
+    }
 
     upperInplace(token);
 
     if (token == "TIMEOUT_TURN") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         options.setTimeControl(val, options.matchTime);
         if (GUIMode && options.matchTime == 100000000 && options.turnTime == 2000000)
             options.timeLimit = false;
     }
     else if (token == "TIMEOUT_MATCH") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         options.setTimeControl(options.turnTime, val);
         if (GUIMode && options.matchTime == 100000000 && options.turnTime == 2000000)
             options.timeLimit = false;
     }
     else if (token == "TIME_LEFT") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         if (val == 2147483647)  // unlimited match time specificed in the protocol
             options.timeLeft = std::numeric_limits<Time>::max();
         else
             options.timeLeft = val;
+        freshBalance = options.timeLeft;
+    }
+    else if (token == "TIME_INCREMENT") {
+        if (!readInteger(in, val))
+            return reject();
+        pendingIncrement = std::max<Time>(0, val);
     }
     else if (token == "MAX_MEMORY" || token == "HASH_SIZE" /* Yixin-Board Extension*/) {
-        std::cin >> val;
-        size_t maxMemSizeKB  = val;  // max memory usage in KiB
-        size_t memReservedKB = 0;
+        if (!readInteger(in, val, 0) || uint64_t(val) >= SIZE_MAX)
+            return reject();
 
         if (token == "MAX_MEMORY") {
-            memReservedKB = Config::GeneralCfg.memoryReservedMB[options.rule.rule] * 1024;
-            if (val == 0) {
-                maxMemSizeKB = 350 * 1024;  // use default gomocup max_memory
-            }
-            else {
-                maxMemSizeKB = val >> 10;  // max memory usage in KB
-                // Warn if max memory is less than 10MB or reserved memory size
-                if (maxMemSizeKB < std::max<size_t>(10240, memReservedKB))
-                    ERRORL("Max memory too small, might exceeds memory limits");
-            }
+            options.maxMemoryBytes = val ? size_t(val) : 350 * 1024 * 1024;
+            options.hashLimitKB    = SIZE_MAX;
+            if (val
+                && (val < 10 * 1024 * 1024
+                    || options.maxMemoryBytes / (1024 * 1024)
+                           < Config::GeneralCfg.memoryReservedMB[options.rule.rule]))
+                ERRORL("Max memory too small, might exceeds memory limits");
         }
+        else
+            options.hashLimitKB = size_t(val);
 
-        setSearcherMemoryLimit(maxMemSizeKB, memReservedKB);
+        setSearcherMemoryLimit(options, board ? board->size() : 15);
     }
     else if (token == "RULE") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
 
-        Rule prevRule = options.rule;
+        const Rule prevRule    = options.rule;
+        const auto prevOpening = options.rule.opRule;
         switch (val) {
         case 0: options.rule = {Rule::FREESTYLE, GameRule::FREEOPEN}; break;
         case 1: options.rule = {Rule::STANDARD, GameRule::FREEOPEN}; break;
@@ -242,21 +301,25 @@ void getOption()
         case 4: options.rule = {Rule::RENJU, GameRule::FREEOPEN}; break;
         case 5: options.rule = {Rule::FREESTYLE, GameRule::SWAP1}; break;
         case 6: options.rule = {Rule::FREESTYLE, GameRule::SWAP2}; break;
-        default:
-            ERRORL("Unknown rule id: " << val << ". Rule is reset to freestyle...");
-            options.rule = {Rule::FREESTYLE, GameRule::FREEOPEN};
+        default: ERRORL("Unknown rule id: " << val << ". Rule is unchanged."); return;
         }
 
-        // Resize TT if memory reserved is different for this rule.
-        // An unset limit (0) stays unset; otherwise it would collapse to 1 KiB (SEARCH-03).
-        if (Search::Engine.searcher()->getMemoryLimit() != 0
-            && Config::GeneralCfg.memoryReservedMB[prevRule]
-                   != Config::GeneralCfg.memoryReservedMB[options.rule.rule]) {
+        // The budgeted calculation includes the networks even for identical configured reserves.
+        // Keep the legacy rule adjustment for other clients (SEARCH-03).
+        if (options.maxMemoryBytes && Search::SearchCfg.budgetedPolicyCache)
+            setSearcherMemoryLimit(options, board ? board->size() : 15);
+        else if (Search::Engine.searcher()->getMemoryLimit() != 0
+                 && Config::GeneralCfg.memoryReservedMB[prevRule]
+                        != Config::GeneralCfg.memoryReservedMB[options.rule.rule]) {
             size_t maxMemSizeKB = Search::Engine.searcher()->getMemoryLimit()
                                   + Config::GeneralCfg.memoryReservedMB[prevRule] * 1024;
-            setSearcherMemoryLimit(maxMemSizeKB,
-                                   Config::GeneralCfg.memoryReservedMB[options.rule.rule] * 1024);
+            size_t       reserveKB = Config::GeneralCfg.memoryReservedMB[options.rule.rule] * 1024;
+            const size_t kb        = maxMemSizeKB <= reserveKB ? 1 : maxMemSizeKB - reserveKB;
+            Search::Engine.searcher()->setMemoryLimit(kb);
         }
+
+        if (prevRule != options.rule || prevOpening != options.rule.opRule)
+            options.increment = options.gameBalance = freshBalance = 0;
 
         // Clear TT if rule is changed
         if (board && prevRule != options.rule) {
@@ -268,12 +331,15 @@ void getOption()
     // Yixin - Board Extension
     /////////////////////////////////////////////////
     else if (token == "MAX_DEPTH") {
-        std::cin >> options.maxDepth;
+        if (!readInteger(in, options.maxDepth))
+            return reject();
+        explicitDepth = true;
     }
     else if (token == "VCTHREAD") {
         // Yixin-Board "checkmate in global search": 0 off, 1 VCT (= VC3), 2 VC2.
         // 3 (VC4) is an extension the GUI never sends. VC5 is internal and not selectable.
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         switch (val) {
         case 0: options.vcnMode.n = Search::VCNLevel::None; break;
         case 1:
@@ -292,15 +358,21 @@ void getOption()
         }
     }
     else if (token == "START_DEPTH") {
-        std::cin >> options.startDepth;
+        if (!readInteger(in, options.startDepth))
+            return reject();
+        explicitDepth = true;
     }
     else if (token == "MAX_NODE") {
-        std::cin >> options.maxNodes;
-        if (options.maxNodes == ULLONG_MAX)
-            options.maxNodes = 0;
+        // -1 and 2^64 - 1 both mean no limit. The extraction wraps -1 to 2^64 - 1.
+        uint64_t   nodes;
+        const bool negative = (in >> std::ws).peek() == '-';
+        if (!(in >> nodes) || !atLineEnd(in) || (negative && nodes != ULLONG_MAX))
+            return reject();
+        options.maxNodes = nodes == ULLONG_MAX ? 0 : nodes;
     }
     else if (token == "SHOW_DETAIL") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         switch (val) {
         default: MESSAGEL("Unknown show_detail, setting to 0."); [[fallthrough]];
         case 0: options.infoMode = Search::SearchOptions::INFO_NONE; break;
@@ -310,7 +382,8 @@ void getOption()
         }
     }
     else if (token == "CAUTION_FACTOR") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
 
         auto prevCandRange = candRange;
 
@@ -340,27 +413,34 @@ void getOption()
         }
     }
     else if (token == "THREAD_NUM") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         val = std::max<int64_t>(val, 1);
         if (Search::Engine.size() != val) {
+            Search::Engine.waitForIdle();
             Search::Engine.setNumThreads(val);
+            if (options.maxMemoryBytes && Search::SearchCfg.budgetedPolicyCache)
+                setSearcherMemoryLimit(options, board ? board->size() : 15);
         }
     }
-    else if (token == "PONDERING") {
-        std::cin >> val;
+    else if (token == "PONDERING" || token == "PONDER") {
+        if (!readInteger(in, val))
+            return reject();
         options.pondering = val == 1;
     }
     // Protocol-required no-ops: these Gomocup/Yixin-Board options are accepted
-    // (their value must be consumed from the stream) but deliberately ignored.
-    else if (token == "GAME_TYPE" || token == "TIME_INCREMENT" || token == "THREAD_SPLIT_DEPTH"
+    // but deliberately ignored.
+    else if (token == "GAME_TYPE" || token == "THREAD_SPLIT_DEPTH"
              || token == "CHECKMATE" || token == "NBESTSYM") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
     }
     else if (token == "FOLDER") {
-        std::cin >> str;  // persistent folder path, deliberately ignored
+        // The rest of the line is the persistent folder path, deliberately ignored.
     }
     else if (token == "USEDATABASE") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         if (val != 1)
             Search::Engine.setupDatabase(nullptr);
         else if (!Search::Engine.dbStorage()) {
@@ -372,18 +452,22 @@ void getOption()
     // Other Extension
     /////////////////////////////////////////////////
     else if (token == "DATABASE_READONLY") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         Database::DatabaseCfg.search.readonlyMode = val == 1;
     }
     else if (token == "SWAPABLE") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
         options.swapable = val == 1;
     }
     else if (token == "STRENGTH") {
-        std::cin >> options.strengthLevel;
+        if (!readInteger(in, options.strengthLevel))
+            return reject();
     }
     else if (token == "MAX_MOVES") {
-        std::cin >> val;
+        if (!readInteger(in, val, INT64_MIN, INT32_MAX))
+            return reject();
         if (val <= 0)
             val = INT32_MAX;
 
@@ -395,7 +479,8 @@ void getOption()
         }
     }
     else if (token == "DRAW_RESULT") {
-        std::cin >> val;
+        if (!readInteger(in, val))
+            return reject();
 
         auto prevDrawResult = options.drawResult;
 
@@ -412,17 +497,25 @@ void getOption()
         }
     }
     else if (token == "EVALUATOR_DRAW_BLACK_WINRATE") {
-        std::cin >> Evaluation::EvalCfg.drawBlackWinRate;
-        Evaluation::EvalCfg.drawBlackWinRate =
-            std::clamp(Evaluation::EvalCfg.drawBlackWinRate, 0.0f, 1.0f);
+        float winRate;
+        if (!(in >> winRate) || !atLineEnd(in))
+            return reject();
+        Evaluation::EvalCfg.drawBlackWinRate = std::clamp(winRate, 0.0f, 1.0f);
     }
     else if (token == "EVALUATOR_DRAW_RATIO") {
-        std::cin >> Evaluation::EvalCfg.drawRatio;
-        Evaluation::EvalCfg.drawRatio = std::clamp(Evaluation::EvalCfg.drawRatio, 0.0f, 1.0f);
+        float drawRatio;
+        if (!(in >> drawRatio) || !atLineEnd(in))
+            return reject();
+        Evaluation::EvalCfg.drawRatio = std::clamp(drawRatio, 0.0f, 1.0f);
     }
     else if (token == "SEARCH_TYPE") {
-        std::cin >> str;
-        Search::Engine.setupSearcher(Search::createSearcher(str));
+        // createSearcher() would replace the searcher by alphabeta for an unknown name.
+        if (!(in >> str) || !atLineEnd(in) || (upperInplace(str) != "ALPHABETA" && str != "MCTS"))
+            return reject();
+        const bool replan = options.maxMemoryBytes && Search::SearchCfg.budgetedPolicyCache;
+        Search::Engine.setupSearcher(Search::createSearcher(str), !replan);
+        if (replan)
+            setSearcherMemoryLimit(options, board ? board->size() : 15);
         Search::Engine.clear(true);
     }
     else {
@@ -466,21 +559,21 @@ void loadHash()
                  "please check if the file is correct.");
 }
 
-void reloadConfig()
+void reloadConfig(std::istream &in)
 {
-    configPath          = readPathFromInput();
+    configPath          = readPathFromInput(in);
     allowInternalConfig = configPath.empty();
     if (allowInternalConfig)
         MESSAGEL("No external config specified, reload internal config.");
 
-    if (!loadConfig())
+    if (!loadConfig(true, &options, board ? board->size() : 15))
         ERRORL("Failed to load config. Please check if config file is correct.");
 }
 
 /// Builds the context for the database protocol handlers in dbcommand.cpp.
-Command::DBCommandContext dbCommandContext()
+Command::DBCommandContext dbCommandContext(std::istream &in = std::cin)
 {
-    return {std::cin, board.get(), options, Search::Engine.dbStorage()};
+    return {in, board.get(), options, Search::Engine.dbStorage()};
 }
 
 void setDatabase()
@@ -497,16 +590,16 @@ void setDatabase()
 
 void restart(bool clearMemory)
 {
+    options.increment = options.gameBalance = freshBalance = 0;
     board->newGame(options.rule);
     Search::Engine.clear(clearMemory);
     std::cout << "OK" << std::endl;
 }
 
-void start()
+void start(std::istream &in)
 {
     int boardSize;
-    std::cin >> boardSize;
-    if (boardSize < 5 || boardSize > MAX_BOARD_SIZE) {
+    if (!readInteger(in, boardSize, 5, MAX_BOARD_SIZE)) {
         ERRORL("Unsupported board size!");
         return;
     }
@@ -518,24 +611,23 @@ void start()
         board               = std::make_unique<Board>(boardSize, candidateRange);
     }
 
+    if (options.maxMemoryBytes && Search::SearchCfg.budgetedPolicyCache)
+        setSearcherMemoryLimit(options, boardSize);
     restart(sizeChanged);
 }
 
 void rectStart()
 {
-    int  x, y;
-    char comma;
-    std::cin >> x >> comma >> y;
     ERRORL("Rectangular board is not supported.");
 }
 
-void takeBack()
+void takeBack(std::istream &in)
 {
-    int  x, y;
-    char comma;
-    std::cin >> x >> comma >> y;
-
-    if (board->ply() > 0) {
+    // The coordinate names an occupied cell or a pass, so only its syntax is checked.
+    int x, y;
+    if (!readCoord(in, x, y) || !atLineEnd(in))
+        ERRORL("Coord is not valid.");
+    else if (board->ply() > 0) {
         board->undo(options.rule);
         std::cout << "OK" << std::endl;
     }
@@ -543,7 +635,7 @@ void takeBack()
         ERRORL("Board is empty now.");
 }
 
-void begin()
+void begin(Time received)
 {
     // The YXANALZ root-move whitelist is one-shot: drop any list left by a prior
     // YXANALZ turn so it cannot leak into this search.
@@ -552,25 +644,28 @@ void begin()
     if (board->ply() != 0)
         ERRORL("Board is not empty.");
     else
-        think(*board);
+        think(*board, received);
 }
 
-void turn()
+void turn(std::istream &in, Time received)
 {
-    // One-shot YXANALZ whitelist: clear before this normal turn search.
-    options.rootMovesWhitelist.clear();
-
-    auto pos = parseLegalCoord(std::cin, *board);
+    auto pos = parseLegalCoord(in, *board);
     if (!pos.has_value())
         return;
+    if (!atLineEnd(in)) {
+        ERRORL("Unexpected input after the coord.");
+        return;
+    }
 
+    // One-shot YXANALZ whitelist: clear before this normal turn search.
+    options.rootMovesWhitelist.clear();
     options.multiPV     = 1;
     options.balanceMode = Search::SearchOptions::BALANCE_NONE;
     board->move(options.rule, *pos);
-    think(*board);
+    think(*board, received);
 }
 
-void getPosition(bool startThink)
+void getPosition(std::optional<Time> received)
 {
     board->newGame(options.rule);
     // One-shot YXANALZ whitelist: clear before rebuilding the position.
@@ -587,7 +682,7 @@ void getPosition(bool startThink)
         std::cin >> coordStr;
         upperInplace(coordStr);
 
-        if (coordStr == "DONE" || std::cin.eof())
+        if (coordStr == "DONE" || !std::cin.good())
             break;
 
         std::optional<Pos> pos;
@@ -655,14 +750,13 @@ void getPosition(bool startThink)
     }
 
     // Start thinking if needed
-    if (startThink)
-        think(*board);
+    if (received)
+        think(*board, received);
 }
 
 void getBlock(bool remove = false)
 {
     int               x, y;
-    char              comma;
     std::string       coordStr;
     std::stringstream ss;
 
@@ -670,14 +764,14 @@ void getBlock(bool remove = false)
         std::cin >> coordStr;
         upperInplace(coordStr);
 
-        if (coordStr == "DONE" || std::cin.eof())
+        if (coordStr == "DONE" || !std::cin.good())
             break;
 
         // Reset the stream to hold only this token, so that a previous bad
         // token can not break the parse of the following coordinates
         ss.str(coordStr);
         ss.clear();
-        if (!(ss >> x >> comma >> y)) {
+        if (!readCoord(ss, x, y)) {
             ERRORL("Block coord is a pass or invalid.");
             continue;
         }
@@ -699,12 +793,17 @@ void getBlock(bool remove = false)
     }
 }
 
-void nbest()
+void nbest(std::istream &in)
 {
+    uint16_t multiPV;
+    if (!readInteger(in, multiPV)) {
+        ERRORL("YXNBEST count must be 0..65535.");
+        return;
+    }
+
     // One-shot YXANALZ whitelist: YXNBEST generates its own root list.
     options.rootMovesWhitelist.clear();
-    std::cin >> options.multiPV;
-    think(*board, std::max<uint16_t>(options.multiPV, 1));
+    think(*board, std::nullopt, std::max<uint16_t>(multiPV, 1));
 }
 
 /// YXANALZ handler: analyze an explicit user-supplied allow-list of depth-0 root
@@ -724,7 +823,7 @@ void analyzeMoves()
     while (true) {
         std::string coordStr;
         std::cin >> coordStr;
-        if (std::cin.eof())
+        if (!std::cin.good())
             break;
         upperInplace(coordStr);
         if (coordStr == "DONE")
@@ -763,17 +862,16 @@ void analyzeMoves()
     options.rootMovesWhitelist = std::move(whitelist);
     options.balanceMode        = Search::SearchOptions::BALANCE_NONE;
     options.multiPV = std::max<uint16_t>(1, (uint16_t)options.rootMovesWhitelist.size());
-    think(*board, options.multiPV);
+    think(*board, std::nullopt, options.multiPV);
 }
 
 /// YXVCN handler: run one search in VCN mode at level 2..4 (the side to move is the attacker),
 /// then restore the level set by INFO VCTHREAD. The level is copied into the search context when
 /// thinking starts, so restoring it right after think() returns is safe.
-void searchVCN()
+void searchVCN(std::istream &in)
 {
-    int64_t level = 0;
-    std::cin >> level;
-    if (level < 2 || level > 4) {
+    int level;
+    if (!readInteger(in, level, 2, 4)) {
         ERRORL("YXVCN level must be 2..4.");
         return;
     }
@@ -782,7 +880,7 @@ void searchVCN()
 
     const Search::VCNLevel prevLevel = options.vcnMode.n;
     options.vcnMode.n                = static_cast<Search::VCNLevel>(level - 1);
-    think(*board);
+    think(*board, std::nullopt);
     options.vcnMode.n = prevLevel;
 }
 
@@ -802,37 +900,17 @@ void showForbid()
     std::cout << '.' << std::endl;
 }
 
-void balance(Search::SearchOptions::BalanceMode mode)
+void balance(std::istream &in, Search::SearchOptions::BalanceMode mode)
 {
+    int bias;
+    if (!readInteger(in, bias, VALUE_EVAL_MIN, VALUE_EVAL_MAX)) {
+        ERRORL("Balance target must be an integer between " << VALUE_EVAL_MIN << " and "
+                                                            << VALUE_EVAL_MAX << '.');
+        return;
+    }
+
     // One-shot YXANALZ whitelist: clear before a balance search.
     options.rootMovesWhitelist.clear();
-
-    std::string line, target, extra;
-    std::getline(std::cin, line);
-    std::istringstream input(line);
-    if (!(input >> target) || input >> extra) {
-        ERRORL("Balance target must be an integer between " << VALUE_EVAL_MIN << " and "
-                                                            << VALUE_EVAL_MAX << '.');
-        return;
-    }
-
-    size_t digit = target[0] == '+' || target[0] == '-' ? 1 : 0;
-    int    bias  = 0;
-    bool   valid = digit < target.size();
-    for (; valid && digit < target.size(); digit++) {
-        char ch = target[digit];
-        if (ch < '0' || ch > '9' || bias > (VALUE_EVAL_MAX - (ch - '0')) / 10)
-            valid = false;
-        else
-            bias = bias * 10 + (ch - '0');
-    }
-    if (!valid) {
-        ERRORL("Balance target must be an integer between " << VALUE_EVAL_MIN << " and "
-                                                            << VALUE_EVAL_MAX << '.');
-        return;
-    }
-    if (target[0] == '-')
-        bias = -bias;
 
     // Revert bias for balance two mode
     options.balanceBias = mode == Search::SearchOptions::BALANCE_TWO ? -bias : bias;
@@ -840,7 +918,7 @@ void balance(Search::SearchOptions::BalanceMode mode)
     if (board->ply() == 0)
         Opening::expandCandidateHalfBoard(*board);
 
-    think(*board, 1, mode, false, true);
+    think(*board, std::nullopt, 1, mode, false, true);
 }
 
 void searchDefend()
@@ -848,7 +926,7 @@ void searchDefend()
     // One-shot YXANALZ whitelist: YXSEARCHDEFEND generates its own root list.
     options.rootMovesWhitelist.clear();
     options.multiPV = board->movesLeft();
-    think(*board, std::max<uint16_t>(options.multiPV, 1));
+    think(*board, std::nullopt, std::max<uint16_t>(options.multiPV, 1));
 }
 
 void swap2board()
@@ -856,8 +934,10 @@ void swap2board()
     // One-shot YXANALZ whitelist: clear before a swap2 search (getPosition() also
     // clears it, but keep this explicit alongside the other think entry points).
     options.rootMovesWhitelist.clear();
+    if (options.rule.opRule != GameRule::SWAP2)
+        options.increment = options.gameBalance = freshBalance = 0;
     options.rule.opRule = GameRule::SWAP2;
-    getPosition(false);
+    getPosition(std::nullopt);
 
     // For empty board, we manually put some openings
     if (board->ply() == 0) {
@@ -880,7 +960,7 @@ void swap2board()
                   << CoordText {opening[2], board->size(), Config::GeneralCfg.ioCoordMode} << std::endl;
     }
     else {
-        think(*board, 1, Search::SearchOptions::BALANCE_NONE, true);
+        think(*board, std::nullopt, 1, Search::SearchOptions::BALANCE_NONE, true);
     }
 }
 
@@ -947,9 +1027,9 @@ void traceSearch()
         MESSAGEL("No TTEntry found.");
 }
 
-void exportModel()
+void exportModel(std::istream &in)
 {
-    auto          modelPath = readPathFromInput();
+    auto          modelPath = readPathFromInput(in);
     std::ofstream modelFile(modelPath, std::ios::binary);
     if (!modelFile.is_open())
         ERRORL("Unable to open weight file: " << modelPath);
@@ -957,33 +1037,108 @@ void exportModel()
         Config::exportModel(modelFile);
 }
 
-void loadModel()
+void loadModel(std::istream &in)
 {
-    auto modelPath = readPathFromInput();
-    loadModelFromFile(modelPath);
+    auto modelPath = readPathFromInput(in);
+    if (modelPath.empty())
+        ERRORL("LOADMODEL needs a path.");
+    else
+        loadModelFromFile(modelPath);
+}
+
+/// True for the commands that take their arguments from std::cin instead of their own line:
+/// - a block up to DONE, which may start on the command line. Yixin-Board sends no newline after
+///   the quoted text of YXEDITTEXTDATABASE;
+/// - a path. Yixin-Board sends it on the line after the command, other clients on the same line.
+bool readsPastLine(const std::string &cmd)
+{
+    static const std::unordered_set<std::string> Commands {
+        "BOARD",
+        "YXBOARD",
+        "SWAP2BOARD",
+        "YXBLOCK",
+        "YXBLOCKUNDO",
+        "YXANALZ",
+        "YXQUERYDATABASEALL",
+        "YXQUERYDATABASEONE",
+        "YXQUERYDATABASETEXT",
+        "YXQUERYDATABASEALLT",
+        "YXEDITTVDDATABASE",
+        "YXEDITTEXTDATABASE",
+        "YXEDITLABELDATABASE",
+        "YXDELETEDATABASEONE",
+        "YXDELETEDATABASEALL",
+        "YXDELETEDATABASEALLPASS",
+        "YXHASHDUMP",
+        "YXHASHLOAD",
+        "YXSETDATABASE",
+        "YXDBTOTXTALL",
+        "YXDBTOTXT",
+        "YXLIBTODB",
+        "YXDBTOLIB",
+        "YXDBSPLIT",
+        "YXDBSPLITPASS",
+    };
+    return Commands.count(cmd) != 0;
+}
+
+/// Discards the rest of the current input line.
+void dropLine()
+{
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
 }
 
 /// Enter protocol loop once and fetch and execute one command from stdin.
 /// @return True if program should exit now.
 bool runProtocol()
 {
+    // Last guard: a handler that reads std::cin itself may leave it failed. Drop the line with the
+    // bad token, otherwise every later read fails too.
+    if (std::cin.fail() && !std::cin.eof() && !std::cin.bad()) {
+        std::cin.clear();
+        dropLine();
+    }
+
     // Read the command from stdin in a blocking way
     std::string cmd;
     std::cin >> cmd;
 
-    // Stop the protocol loop when reaching EOF
+    // Stop the protocol loop when reaching EOF or when the stream is broken
     // We do not stop thinking here, but let the outer loop to wait for its finish.
-    if (std::cin.eof())
+    if (!std::cin.good())
         return true;
 
     // We assume the command is in uppercase, but also support lowercase
     upperInplace(cmd);
+
+    // Timestamp the command token, before waiting for arguments, BOARD rows
+    // (including DONE), or the previous move's callback to release the lock.
+    const Time received = cmd == "BEGIN" || cmd == "TURN" || cmd == "BOARD" ? now() : 0;
 
     auto CheckBoardOK = [&](auto f) {
         if (!board)
             ERRORL("No game has been started.");
         else
             f();
+    };
+
+    // For the commands in readsPastLine(): without a board, their input is consumed the way the
+    // handler would, so that no part of it runs as a command.
+    auto CheckBoardOrSkip = [&](auto f, auto skipInput) {
+        CheckBoardOK(f);
+        if (!board)
+            skipInput();
+    };
+    auto SkipBlock = [] { skipPosition(std::cin); };
+    auto SkipPath  = [] { readPathFromInput(); };
+    auto SkipText  = [] {
+        std::string text;
+        std::cin >> std::ws >> std::quoted(text);
+        skipPosition(std::cin);
+    };
+    auto SkipLabel = [] {
+        dropLine();  // the label may itself be DONE
+        skipPosition(std::cin);
     };
 
     // clang-format off
@@ -997,15 +1152,29 @@ bool runProtocol()
         // cleared by the next startThinking.
         Search::Engine.stopThinking();
 #ifdef MULTI_THREADING
-        std::lock_guard<std::mutex> stopLock(protocolMutex);
-        Search::Engine.stopThinking();
+        {
+            std::lock_guard<std::mutex> stopLock(protocolMutex);
+            Search::Engine.stopThinking();
+        }
 #endif
+        dropLine();
         return false;
     }
     // Any other command is dropped while thinking; discard the rest of its
     // line as well, so its argument tokens are not parsed as commands later.
     else if (thinking)
-        return std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n'), false;
+        return dropLine(), false;
+
+    // Any other command owns the rest of its line, so an argument can neither come from the next
+    // line nor run as a command. Read it before taking the lock, because the read can block.
+    std::istringstream line;
+    if (!readsPastLine(cmd)) {
+        std::string arguments;
+        std::getline(std::cin, arguments);
+        if (!arguments.empty() && arguments.back() == '\r')
+            arguments.pop_back();
+        line.str(arguments);
+    }
 
 #ifdef MULTI_THREADING
     std::lock_guard<std::mutex> lock(protocolMutex);
@@ -1021,9 +1190,9 @@ bool runProtocol()
      && cmd != "YXQUERYDATABASEALLT")      Search::Engine.stopThinking();
 
     if (cmd == "ABOUT")                    std::cout << getEngineInfo() << std::endl;
-    else if (cmd == "START")               start();
+    else if (cmd == "START")               start(line);
     else if (cmd == "RECTSTART")           rectStart();
-    else if (cmd == "INFO")                getOption();
+    else if (cmd == "INFO")                getOption(line);
     else if (cmd == "YXSHOWINFO")          setGUIMode();
     else if (cmd == "YXHASHCLEAR")         clearHash();
     else if (cmd == "YXSHOWHASHUSAGE")     showHashUsage();
@@ -1034,41 +1203,44 @@ bool runProtocol()
     else if (cmd == "YXDBTOTXTALL")        { auto ctx = dbCommandContext(); databaseToTxt(ctx, false); }
     else if (cmd == "YXDBTOTXT")           { auto ctx = dbCommandContext(); databaseToTxt(ctx, true); }
     else if (cmd == "YXLIBTODB")           { auto ctx = dbCommandContext(); libToDatabase(ctx); }
-    else if (cmd == "YXDBTOLIB")           CheckBoardOK([] { auto ctx = dbCommandContext(); databaseToLib(ctx); });
-    else if (cmd == "RELOADCONFIG")        reloadConfig();
-    else if (cmd == "LOADMODEL")           loadModel();
-    else if (cmd == "EXPORTMODEL")         exportModel();
-    else if (cmd == "BENCH")               benchmark();
+    else if (cmd == "YXDBTOLIB")           CheckBoardOrSkip([] { auto ctx = dbCommandContext(); databaseToLib(ctx); }, SkipPath);
+    else if (cmd == "RELOADCONFIG")        reloadConfig(line);
+    else if (cmd == "LOADMODEL")           loadModel(line);
+    else if (cmd == "EXPORTMODEL")         exportModel(line);
+    else if (cmd == "BENCH")               benchmark(&options);
+#ifdef AB_TUNING
+    else if (cmd == "YXTUNING")            std::cout << Search::AB::describeTuning(Search::SearchCfg) << "TUNING END" << std::endl;
+#endif
     else if (cmd == "RESTART")             CheckBoardOK([] { restart(false); });
-    else if (cmd == "TAKEBACK")            CheckBoardOK(takeBack);
-    else if (cmd == "BEGIN")               CheckBoardOK(begin);
-    else if (cmd == "TURN")                CheckBoardOK(turn);
-    else if (cmd == "BOARD")               CheckBoardOK([] { getPosition(true); });
-    else if (cmd == "YXBOARD")             CheckBoardOK([] { getPosition(false); });
-    else if (cmd == "YXBLOCK")             CheckBoardOK([] { getBlock(false); });
-    else if (cmd == "YXBLOCKUNDO")         CheckBoardOK([] { getBlock(true); });
+    else if (cmd == "TAKEBACK")            CheckBoardOK([&] { takeBack(line); });
+    else if (cmd == "BEGIN")               CheckBoardOK([&] { begin(received); });
+    else if (cmd == "TURN")                CheckBoardOK([&] { turn(line, received); });
+    else if (cmd == "BOARD")               CheckBoardOrSkip([&] { getPosition(received); }, SkipBlock);
+    else if (cmd == "YXBOARD")             CheckBoardOrSkip([] { getPosition(std::nullopt); }, SkipBlock);
+    else if (cmd == "YXBLOCK")             CheckBoardOrSkip([] { getBlock(false); }, SkipBlock);
+    else if (cmd == "YXBLOCKUNDO")         CheckBoardOrSkip([] { getBlock(true); }, SkipBlock);
     else if (cmd == "YXBLOCKRESET")        CheckBoardOK([] { options.blockMoves.clear(); });
-    else if (cmd == "YXNBEST")             CheckBoardOK(nbest);
-    else if (cmd == "YXANALZ")             CheckBoardOK(analyzeMoves);
-    else if (cmd == "YXVCN")               CheckBoardOK(searchVCN);
+    else if (cmd == "YXNBEST")             CheckBoardOK([&] { nbest(line); });
+    else if (cmd == "YXANALZ")             CheckBoardOrSkip(analyzeMoves, SkipBlock);
+    else if (cmd == "YXVCN")               CheckBoardOK([&] { searchVCN(line); });
     else if (cmd == "YXSHOWFORBID")        CheckBoardOK(showForbid);
-    else if (cmd == "YXBALANCEONE")        CheckBoardOK([] { balance(Search::SearchOptions::BALANCE_ONE); });
-    else if (cmd == "YXBALANCETWO")        CheckBoardOK([] { balance(Search::SearchOptions::BALANCE_TWO); });
-    else if (cmd == "YXQUERYDATABASEALL")  CheckBoardOK([] { auto ctx = dbCommandContext(); queryDatabaseAll(ctx, true); });
-    else if (cmd == "YXQUERYDATABASEONE")  CheckBoardOK([] { auto ctx = dbCommandContext(); queryDatabaseOne(ctx, true); });
-    else if (cmd == "YXQUERYDATABASETEXT") CheckBoardOK([] { auto ctx = dbCommandContext(); queryDatabaseText(ctx, true); });
-    else if (cmd == "YXQUERYDATABASEALLT") CheckBoardOK([] { auto ctx = dbCommandContext(); queryDatabaseAll(ctx, true); queryDatabaseText(ctx, false); });
-    else if (cmd == "YXEDITTVDDATABASE")   CheckBoardOK([] { auto ctx = dbCommandContext(); editDatabaseTVD(ctx); });
-    else if (cmd == "YXEDITTEXTDATABASE")  CheckBoardOK([] { auto ctx = dbCommandContext(); editDatabaseText(ctx); });
-    else if (cmd == "YXEDITLABELDATABASE") CheckBoardOK([] { auto ctx = dbCommandContext(); editDatabaseBoardLabel(ctx); });
-    else if (cmd == "YXDELETEDATABASEONE") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseOne(ctx, true); });
-    else if (cmd == "YXDELETEDATABASEALL") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseAll(ctx, true); });
-    else if (cmd == "YXDELETEDATABASEALLPASS") CheckBoardOK([] { auto ctx = dbCommandContext(); deleteDatabaseAll(ctx, true, Database::BranchScope::IncludePass); });
+    else if (cmd == "YXBALANCEONE")        CheckBoardOK([&] { balance(line, Search::SearchOptions::BALANCE_ONE); });
+    else if (cmd == "YXBALANCETWO")        CheckBoardOK([&] { balance(line, Search::SearchOptions::BALANCE_TWO); });
+    else if (cmd == "YXQUERYDATABASEALL")  CheckBoardOrSkip([] { auto ctx = dbCommandContext(); queryDatabaseAll(ctx, true); }, SkipBlock);
+    else if (cmd == "YXQUERYDATABASEONE")  CheckBoardOrSkip([] { auto ctx = dbCommandContext(); queryDatabaseOne(ctx, true); }, SkipBlock);
+    else if (cmd == "YXQUERYDATABASETEXT") CheckBoardOrSkip([] { auto ctx = dbCommandContext(); queryDatabaseText(ctx, true); }, SkipBlock);
+    else if (cmd == "YXQUERYDATABASEALLT") CheckBoardOrSkip([] { auto ctx = dbCommandContext(); queryDatabaseAll(ctx, true); queryDatabaseText(ctx, false); }, SkipBlock);
+    else if (cmd == "YXEDITTVDDATABASE")   CheckBoardOrSkip([] { auto ctx = dbCommandContext(); editDatabaseTVD(ctx); }, SkipBlock);
+    else if (cmd == "YXEDITTEXTDATABASE")  CheckBoardOrSkip([] { auto ctx = dbCommandContext(); editDatabaseText(ctx); }, SkipText);
+    else if (cmd == "YXEDITLABELDATABASE") CheckBoardOrSkip([] { auto ctx = dbCommandContext(); editDatabaseBoardLabel(ctx); }, SkipLabel);
+    else if (cmd == "YXDELETEDATABASEONE") CheckBoardOrSkip([] { auto ctx = dbCommandContext(); deleteDatabaseOne(ctx, true); }, SkipBlock);
+    else if (cmd == "YXDELETEDATABASEALL") CheckBoardOrSkip([] { auto ctx = dbCommandContext(); deleteDatabaseAll(ctx, true); }, SkipBlock);
+    else if (cmd == "YXDELETEDATABASEALLPASS") CheckBoardOrSkip([] { auto ctx = dbCommandContext(); deleteDatabaseAll(ctx, true, Database::BranchScope::IncludePass); }, SkipBlock);
     else if (cmd == "YXSEARCHDEFEND")      CheckBoardOK(searchDefend);
-    else if (cmd == "YXDBSPLIT")           CheckBoardOK([] { auto ctx = dbCommandContext(); splitDatabase(ctx); });
-    else if (cmd == "YXDBSPLITPASS")       CheckBoardOK([] { auto ctx = dbCommandContext(); splitDatabase(ctx, Database::BranchScope::IncludePass); });
-    else if (cmd == "YXDBMERGE")           CheckBoardOK([] { auto ctx = dbCommandContext(); mergeDatabase(ctx); });
-    else if (cmd == "SWAP2BOARD")          CheckBoardOK(swap2board);
+    else if (cmd == "YXDBSPLIT")           CheckBoardOrSkip([] { auto ctx = dbCommandContext(); splitDatabase(ctx); }, SkipPath);
+    else if (cmd == "YXDBSPLITPASS")       CheckBoardOrSkip([] { auto ctx = dbCommandContext(); splitDatabase(ctx, Database::BranchScope::IncludePass); }, SkipPath);
+    else if (cmd == "YXDBMERGE")           CheckBoardOK([&] { auto ctx = dbCommandContext(line); mergeDatabase(ctx); });
+    else if (cmd == "SWAP2BOARD")          CheckBoardOrSkip(swap2board, SkipBlock);
     else if (cmd == "TRACEBOARD")          CheckBoardOK(traceBoard);
     else if (cmd == "TRACESEARCH")         CheckBoardOK(traceSearch);
     else if (!GUIMode)                     ERRORL("Unknown command: " << cmd);

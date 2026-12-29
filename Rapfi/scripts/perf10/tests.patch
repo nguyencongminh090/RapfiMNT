@@ -1,0 +1,16 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -735,2 +735,3 @@
+         tests/testmain.cpp
++        tests/work_test.cpp
+         tests/generateRootMoves_tests.cpp
+--- a/tests/testmain.cpp
++++ b/tests/testmain.cpp
+@@ -52,2 +52,3 @@
+ void runMix9svqAccTests();
++void runWorkTests();
+
+@@ -98,2 +99,3 @@
+     runMix9svqAccTests();
++    runWorkTests();
+

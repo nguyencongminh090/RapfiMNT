@@ -16,6 +16,26 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+// TTEntry::readSnapshot/writeSnapshot and probe_readonly (peek) adapted for Rapfi on 2026-12-26
+// from Momoku src/tt.cpp (ec762459). The following notice applies to that code.
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Copyright (C) 2024-2026 Momoku contributors
+//
+// This file is part of Momoku.
+//
+// Momoku is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 3 of the License.
+//
+// Momoku is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Momoku. If not, see <https://www.gnu.org/licenses/>.
+
 #include "hashtable.h"
 
 #include "../core/compressor.h"
@@ -24,8 +44,12 @@
 #include "../core/utils.h"
 #include "searchthread.h"
 
+#include <algorithm>
 #include <cassert>
-#include <cstring>  // For std::memset
+#include <climits>
+#include <cstring>
+#include <new>
+#include <type_traits>
 #include <vector>
 #ifdef MULTI_THREADING
     #include <thread>
@@ -37,53 +61,118 @@ namespace Search {
 
 static constexpr int ENTRIES_PER_BUCKET = 5;
 
-/// TTEntry struct is a single entry in the transposition table.
-/// To achieve the maximum space efficiency, each TTEntry struct
-/// is compactly stored, using 12 bytes:
-///     key32        32 bit     (lower 32bit of zobrist key xor data)
-///     value        16 bit     (value of search)
-///     eval         16 bit     (value of static evaluation)
-///     pvNode        1 bit     (is this node pv)
-///     bound         2 bit     (the bound of search value)
-///     best         13 bit     (best move only uses the lower 10 bits)
-///     depth         8 bit     (depth in the search)
-///     generation    8 bit     (used to find a best replacement entry)
-struct TTEntry
-{
-    uint32_t key32;
-    union {
-        struct
-        {
-            int16_t  value16;
-            int16_t  eval16;
-            uint16_t pvBoundBest16;
-            uint8_t  depth8;
-            uint8_t  generation8;
-        };
-        uint32_t data[2];
-    };
+/// VER 001 uses native byte order. Move + 1 occupies the low ten bits
+/// (PASS = 0, NONE = 1), bound bits 13-14 and PV bit 15.
+static constexpr int MoveMask = 0x3ff;
+static_assert(Pos(MAX_BOARD_SIZE - 1, MAX_BOARD_SIZE - 1) + 1 <= MoveMask);
 
-    uint32_t key() const { return key32 ^ data[0] ^ data[1]; }
+struct TTWords
+{
+    uint32_t key, values, metadata;
 };
 
-// Sanity check on TTEntry size
-static_assert(sizeof(TTEntry) == 12);
+struct TTEntrySnapshot
+{
+    uint32_t key32;
+    int16_t  value16;
+    int16_t  eval16;
+    uint16_t pvBoundBest16;
+    uint8_t  depth8;
+    uint8_t  generation8;
 
-/// TTBucket Struct contains 5 TTEntry (64 bytes), which should be fitted into one cache line.
-/// Cache-line aligned so one probe/store touches exactly one cache line (MEM-01 / MEM-05).
+    TTWords words() const
+    {
+        TTWords result;
+        std::memcpy(&result, this, sizeof(result));
+        return result;
+    }
+
+    uint32_t encodedKey(uint32_t tag) const
+    {
+        const TTWords w = words();
+        return tag ^ w.values ^ w.metadata;
+    }
+
+    // A cleared slot also decodes to tag zero. Only occupied slots can match.
+    bool matches(uint32_t tag) const { return depth8 && key32 == encodedKey(tag); }
+    Pos  move() const { return Pos((pvBoundBest16 & MoveMask) - 1); }
+
+    TTData decode(int ply) const
+    {
+        return {storedValueToSearchValue(value16, ply),
+                Value(eval16),
+                bool(pvBoundBest16 >> 15),
+                Bound((pvBoundBest16 >> 13) & 0x3),
+                move(),
+                int(depth8) + int(DEPTH_LOWER_BOUND)};
+    }
+};
+
+static_assert(sizeof(TTWords) == 12 && sizeof(TTEntrySnapshot) == 12);
+static_assert(std::is_trivially_copyable_v<TTEntrySnapshot>);
+
+// The three words can come from different writers. The XOR tag rejects many
+// such snapshots, but neither a hit nor a refresh implies 96-bit atomicity.
+struct TTEntry
+{
+    std::atomic<uint32_t> key, values, metadata;
+
+    TTEntrySnapshot readSnapshot() const
+    {
+        const TTWords   w {key.load(std::memory_order_relaxed),
+                         values.load(std::memory_order_relaxed),
+                         metadata.load(std::memory_order_relaxed)};
+        TTEntrySnapshot snapshot;
+        std::memcpy(&snapshot, &w, sizeof(snapshot));
+        return snapshot;
+    }
+
+    void writeSnapshot(const TTEntrySnapshot &snapshot)
+    {
+        const TTWords w = snapshot.words();
+        key.store(w.key, std::memory_order_relaxed);
+        values.store(w.values, std::memory_order_relaxed);
+        metadata.store(w.metadata, std::memory_order_relaxed);
+    }
+};
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(sizeof(TTEntry) == 12 && alignof(TTEntry) == 4);
+
+struct DumpBucket
+{
+    TTEntrySnapshot entry[ENTRIES_PER_BUCKET];
+    char            padding[4];
+};
+
+static_assert(sizeof(DumpBucket) == 64);
+
+/// One cache line per probe/store (MEM-01 / MEM-05).
 struct alignas(MemAlloc::CacheLineSize) TTBucket
 {
     TTEntry entry[ENTRIES_PER_BUCKET];
     char    _padding[4];
+
+    // Exclusive initialization only. Construct the atomics with actual
+    // values, including on first touch (C++17 default construction doesn't).
+    void initialize(const DumpBucket &bucket)
+    {
+        for (int i = 0; i < ENTRIES_PER_BUCKET; ++i) {
+            const TTWords w = bucket.entry[i].words();
+            ::new (&entry[i]) TTEntry {w.key, w.values, w.metadata};
+        }
+        std::memcpy(_padding, bucket.padding, sizeof(_padding));
+    }
 };
 
-// Enforce both halves of "one bucket occupies exactly one cache line" plus exact padding accounting.
+static_assert(std::is_trivially_destructible_v<TTBucket>);
+
+// Enforce both halves of "one bucket occupies exactly one cache line" plus exact padding
+// accounting.
 static_assert(sizeof(TTBucket) == MemAlloc::CacheLineSize,
               "TTBucket must be exactly one cache line");
-static_assert(alignof(TTBucket) == MemAlloc::CacheLineSize,
-              "TTBucket must be cache-line aligned");
-static_assert(ENTRIES_PER_BUCKET * sizeof(TTEntry) + sizeof(TTBucket::_padding)
-                  == sizeof(TTBucket),
+static_assert(alignof(TTBucket) == MemAlloc::CacheLineSize, "TTBucket must be cache-line aligned");
+static_assert(ENTRIES_PER_BUCKET * sizeof(TTEntry) + sizeof(TTBucket::_padding) == sizeof(TTBucket),
               "TTBucket has padding beyond the explicit _padding member");
 
 /// Runtime half of the cache-line alignment invariant for memory returned via `void *` allocator.
@@ -107,38 +196,38 @@ HashTable::~HashTable()
     MemAlloc::alignedLargePageFree(table);
 }
 
+static TTBucket *allocateBuckets(size_t count)
+{
+    void *storage = MemAlloc::alignedLargePageAlloc(count * sizeof(TTBucket));
+    if (!storage)
+        return nullptr;
+
+    assertTableIsCacheLineAligned(static_cast<TTBucket *>(storage));
+    // Start the array lifetime without serially zeroing all pages.
+    return ::new (storage) TTBucket[count];
+}
+
 void HashTable::resize(size_t hashSizeKB)
 {
-    size_t newNumBuckets = hashSizeKB * (1024 / sizeof(TTBucket));
-    newNumBuckets        = std::max<size_t>(newNumBuckets, 1);
-
-    if (newNumBuckets == numBuckets)
+    constexpr size_t BucketsPerKB = 1024 / sizeof(TTBucket);
+    const size_t     requested =
+        std::max<size_t>(std::min(hashSizeKB, SIZE_MAX / 2 / 1024) * BucketsPerKB, 1);
+    if (requested == numBuckets)
         return;
 
-    numBuckets = newNumBuckets;
-
-    if (table) {
+    // Global TT construction can precede construction of Engine.
+    const bool initial = !table;
+    if (!initial) {
         Engine.waitForIdle();
         MemAlloc::alignedLargePageFree(table);
-        table = nullptr;
     }
 
-    size_t tryNumBuckets = numBuckets;
-    while (tryNumBuckets) {
-        size_t allocSize = sizeof(TTBucket) * tryNumBuckets;
-        table            = static_cast<TTBucket *>(MemAlloc::alignedLargePageAlloc(allocSize));
+    numBuckets = requested;
+    while (numBuckets && !(table = allocateBuckets(numBuckets)))
+        numBuckets /= 2;
 
-        if (!table)
-            tryNumBuckets /= 2;
-        else
-            break;
-    }
-
-    if (tryNumBuckets != numBuckets) {
-        numBuckets = tryNumBuckets;
+    if (numBuckets != requested) {
         ERRORL("Failed to allocate " << hashSizeKB << " KB for transposition table.");
-
-        // Exit program if failed to allocate 1 cluster
         if (!numBuckets)
             std::exit(EXIT_FAILURE);
 
@@ -146,39 +235,42 @@ void HashTable::resize(size_t hashSizeKB)
                               << " KB for transposition table.");
     }
 
-    assertTableIsCacheLineAligned(table);
-    clear();
+    reset(initial ? 1 : Engine.size());
 }
 
 void HashTable::clear()
 {
+    Engine.waitForIdle();
+    reset(Engine.size());
+}
+
+void HashTable::reset(size_t numThreads)
+{
+    auto clearRange = [this](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i)
+            table[i].initialize({});
+    };
+
 #if defined(MULTI_THREADING) && !defined(__EMSCRIPTEN__)
-    // Clear hash table in a multi-threaded way
-    std::vector<std::thread> threads;
-    size_t                   numThreads = std::max<size_t>(Engine.size(), 1);
-    size_t                   stride     = numBuckets / numThreads;
-
-    for (size_t idx = 0; idx < numThreads; idx++) {
-        threads.emplace_back([=]() {
-            // Thread binding gives faster search on systems with a first-touch policy
-            if (Engine.size() > 8)
-                Numa::bindThisThread(idx);
-
-            // Each thread will zero its part of the hash table
-            size_t start = stride * idx;
-            size_t len   = idx != numThreads - 1 ? stride : numBuckets - start;
-
-            std::memset(&table[start], 0, len * sizeof(TTBucket));
-        });
+    numThreads = std::min(numThreads, numBuckets);
+    if (numThreads > 1) {
+        std::vector<std::thread> threads;
+        const size_t             stride = numBuckets / numThreads;
+        for (size_t idx = 0; idx < numThreads; ++idx) {
+            threads.emplace_back([=]() {
+                if (numThreads > 8)
+                    Numa::bindThisThread(idx);
+                clearRange(stride * idx, idx + 1 == numThreads ? numBuckets : stride * (idx + 1));
+            });
+        }
+        for (auto &th : threads)
+            th.join();
     }
-
-    for (std::thread &th : threads)
-        th.join();
-#else
-    std::memset(table, 0, numBuckets * sizeof(TTBucket));
+    else
 #endif
+        clearRange(0, numBuckets);
 
-    generation = 0;
+    generation.store(0, std::memory_order_relaxed);
 }
 
 TTEntry *HashTable::firstEntry(HashKey key) const
@@ -191,6 +283,25 @@ void HashTable::prefetch(HashKey key) const
     ::prefetch(firstEntry(key));
 }
 
+// Keep the checked snapshot for both decoding and any generation refresh.
+static FORCE_INLINE TTEntry *findEntry(TTEntry *entries, uint32_t tag, TTEntrySnapshot &snapshot)
+{
+    for (int i = 0; i < ENTRIES_PER_BUCKET; ++i) {
+        snapshot = entries[i].readSnapshot();
+        if (snapshot.matches(tag))
+            return &entries[i];
+    }
+    return nullptr;
+}
+
+std::optional<TTData> HashTable::peek(HashKey hashKey, int ply) const
+{
+    TTEntrySnapshot snapshot;
+    if (findEntry(firstEntry(hashKey), uint32_t(hashKey), snapshot))
+        return snapshot.decode(ply);
+    return std::nullopt;
+}
+
 bool HashTable::probe(HashKey hashKey,
                       Value  &ttValue,
                       Value  &ttEval,
@@ -200,30 +311,25 @@ bool HashTable::probe(HashKey hashKey,
                       int    &ttDepth,
                       int     ply)
 {
-    TTEntry *entry = firstEntry(hashKey);
-    uint32_t key32 = uint32_t(hashKey);
+    TTEntrySnapshot tte;
+    TTEntry        *entry = findEntry(firstEntry(hashKey), uint32_t(hashKey), tte);
+    if (!entry)
+        return false;
 
-    // Iterate the bucket to find a matched entry
-    for (int i = 0; i < ENTRIES_PER_BUCKET; i++) {
-        TTEntry tte = entry[i];  // Copy tte from shared memory to stack
+    // A racing store can be lost. Never combine a later live read
+    // with the payload whose tag we just checked.
+    tte.generation8 = generation.load(std::memory_order_relaxed);
+    tte.key32       = tte.encodedKey(uint32_t(hashKey));
+    entry->writeSnapshot(tte);
 
-        if (tte.key() == key32) {
-            // Update current entry's generation, as well as key32
-            entry[i].generation8 = generation;
-            entry[i].key32 ^= tte.data[1] ^ entry[i].data[1];
-
-            ttValue = storedValueToSearchValue(tte.value16, ply);
-            ttEval  = Value(tte.eval16);
-            ttIsPv  = bool(tte.pvBoundBest16 >> 15);
-            ttBound = Bound((tte.pvBoundBest16 >> 13) & 0x3);
-            ttMove  = Pos((tte.pvBoundBest16 & 0x3ff) - 1);
-            ttDepth = int(tte.depth8) + (int)DEPTH_LOWER_BOUND;
-
-            return true;
-        }
-    }
-
-    return false;
+    const auto data = tte.decode(ply);
+    ttValue         = data.value;
+    ttEval          = data.eval;
+    ttIsPv          = data.isPv;
+    ttBound         = data.bound;
+    ttMove          = data.move;
+    ttDepth         = data.depth;
+    return true;
 }
 
 void HashTable::store(HashKey hashKey,
@@ -235,50 +341,49 @@ void HashTable::store(HashKey hashKey,
                       int     depth,
                       int     ply)
 {
-    TTEntry *entry        = firstEntry(hashKey);
-    uint32_t newKey32     = uint32_t(hashKey);
-    TTEntry *replace      = &entry[0];
-    auto     replaceValue = [=](const TTEntry &e) {
-        uint8_t relativeAge = generation - e.generation8;
-        return int(e.depth8) - int(relativeAge);
-    };
+    TTEntry        *entry    = firstEntry(hashKey);
+    const uint32_t  newKey32 = uint32_t(hashKey);
+    const uint8_t   current  = generation.load(std::memory_order_relaxed);
+    int             replace  = 0;
+    int             lowest   = INT_MAX;
+    TTEntrySnapshot previous {};
+    bool            sameKey = false;
 
-    // Iterate the bucket to find a matched entry or a least valuable entry for replacement
-    for (int i = 0; i < ENTRIES_PER_BUCKET; i++) {
-        if (entry[i].key() == newKey32) {
-            replace = &entry[i];
+    // Compare each slot once. Use the same matching snapshot for depth
+    // protection and move inheritance, even if the live entry changes.
+    for (int i = 0; i < ENTRIES_PER_BUCKET; ++i) {
+        const TTEntrySnapshot candidate = entry[i].readSnapshot();
+        if (candidate.matches(newKey32)) {
+            replace  = i;
+            previous = candidate;
+            sameKey  = true;
             break;
         }
-        if (replaceValue(entry[i]) < replaceValue(*replace))
-            replace = &entry[i];
+        const uint8_t relativeAge = current - candidate.generation8;
+        const int     score       = int(candidate.depth8) - int(relativeAge);
+        if (score < lowest) {
+            lowest  = score;
+            replace = i;
+        }
     }
 
-    uint32_t oldKey32 = replace->key();
-
-    // We only overwrite the same position if the new record has an exact bound
-    // or a depth that is nearly as deep as the last one
-    if (bound != BOUND_EXACT && newKey32 == oldKey32
-        && depth + 2 < replace->depth8 + (int)DEPTH_LOWER_BOUND)
+    if (bound != BOUND_EXACT && sameKey && depth + 2 < previous.depth8 + (int)DEPTH_LOWER_BOUND)
         return;
 
     assert(value >= VALUE_NONE && value <= VALUE_INFINITE);
     assert(depth > (int)DEPTH_LOWER_BOUND && depth < (int)DEPTH_LOWER_BOUND + 256);
 
-    // Use previous stored best move if we do not have a best move this time
-    if (move == Pos::NONE && newKey32 == oldKey32)
-        move = Pos((replace->pvBoundBest16 & 0x3ff) - 1);
+    if (move == Pos::NONE && sameKey)
+        move = previous.move();
 
-    // Construct the new tt entry on stack first, then copy it to shared memory
-    // Note that best move is stored by adding 1 to offset the Pos::PASS.
-    TTEntry newEntry;
+    TTEntrySnapshot newEntry {};
     newEntry.value16       = int16_t(searchValueToStoredValue(value, ply));
     newEntry.eval16        = int16_t(eval);
     newEntry.pvBoundBest16 = uint16_t(isPv) << 15 | uint16_t(bound) << 13 | uint16_t((int)move + 1);
     newEntry.depth8        = uint8_t(depth - (int)DEPTH_LOWER_BOUND);
-    newEntry.generation8   = uint8_t(generation);
-    newEntry.key32         = newKey32 ^ newEntry.data[0] ^ newEntry.data[1];
-
-    *replace = newEntry;  // Copy to shared memory
+    newEntry.generation8   = current;
+    newEntry.key32         = newEntry.encodedKey(newKey32);
+    entry[replace].writeSnapshot(newEntry);
 }
 
 void HashTable::dump(std::ostream &outStream) const
@@ -290,17 +395,21 @@ void HashTable::dump(std::ostream &outStream) const
     // Write hash dump magic
     out->write(HashDumpMagicString, sizeof(HashDumpMagicString));
     out->write(reinterpret_cast<const char *>(&numBuckets), sizeof(numBuckets));
-    out->write(reinterpret_cast<const char *>(&generation), sizeof(generation));
+    const uint8_t current = generation.load(std::memory_order_relaxed);
+    out->write(reinterpret_cast<const char *>(&current), sizeof(current));
 
     for (size_t i = 0; i < numBuckets; i++) {
-        TTBucket &cluster = table[i];
-        out->write(reinterpret_cast<const char *>(&cluster), sizeof(TTBucket));
+        DumpBucket bucket;
+        for (int j = 0; j < ENTRIES_PER_BUCKET; ++j)
+            bucket.entry[j] = table[i].entry[j].readSnapshot();
+        std::memcpy(bucket.padding, table[i]._padding, sizeof(bucket.padding));
+        out->write(reinterpret_cast<const char *>(&bucket), sizeof(bucket));
     }
 }
 
 bool HashTable::load(std::istream &inStream)
 {
-    Compressor    compressor(inStream, Compressor::Type::LZ4_DEFAULT);
+    Compressor    compressor(inStream, Compressor::Type::LZ4_CHECKED);
     std::istream *in = compressor.openInputStream();
     if (!in)
         return false;
@@ -325,39 +434,28 @@ bool HashTable::load(std::istream &inStream)
     if (!*in || newNumBuckets == 0 || newNumBuckets > (SIZE_MAX / 2) / sizeof(TTBucket))
         return false;
 
-    // The live table is about to be replaced. A stopped search is drained
-    // asynchronously, so wait for all threads to go idle before changing
-    // numBuckets or freeing the storage they may still probe (the same
-    // discipline as resize()).
-    Engine.waitForIdle();
-
-    numBuckets = newNumBuckets;
-    generation = newGeneration;
-
-    if (table)
-        MemAlloc::alignedLargePageFree(table);
-    size_t allocSize = sizeof(TTBucket) * numBuckets;
-    table            = static_cast<TTBucket *>(MemAlloc::alignedLargePageAlloc(allocSize));
-    if (!table) {
-        // Allocation failure must not leave the TT unusable (probe/store/
-        // prefetch and hashUsage all assume a valid table). Fall back to a
-        // fresh table via resize(), which follows the established degradation
-        // policy (halve until an allocation succeeds, exit if even one bucket
-        // is impossible).
-        ERRORL("Failed to allocate " << (allocSize >> 10) << " KB for loading hash table.");
-        size_t targetSizeKB = std::max<size_t>(allocSize >> 10, 1);
-        numBuckets          = 0;  // force resize() to reallocate
-        resize(targetSizeKB);
+    LargePagePtr<TTBucket> replacement(allocateBuckets(newNumBuckets));
+    if (!replacement)
         return false;
+
+    for (size_t i = 0; i < newNumBuckets; ++i) {
+        DumpBucket bucket;
+        if (!in->read(reinterpret_cast<char *>(&bucket), sizeof(bucket)))
+            return false;
+        replacement.get()[i].initialize(bucket);
     }
 
-    assertTableIsCacheLineAligned(table);
+    // peek also returns EOF on a decompression error (including a missing
+    // checksum). Only a clean end of frame can commit the replacement.
+    if (in->peek() != std::istream::traits_type::eof() || in->bad())
+        return false;
 
-    for (size_t i = 0; i < numBuckets; i++) {
-        TTBucket &cluster = table[i];
-        in->read(reinterpret_cast<char *>(&cluster), sizeof(TTBucket));
-    }
-    return *in && in->peek() == std::ios::traits_type::eof();
+    Engine.waitForIdle();
+    MemAlloc::alignedLargePageFree(table);
+    table      = replacement.release();
+    numBuckets = newNumBuckets;
+    generation.store(newGeneration, std::memory_order_relaxed);
+    return true;
 }
 
 int HashTable::hashUsage() const
@@ -368,11 +466,12 @@ int HashTable::hashUsage() const
     // divide by zero. numBuckets >= 1 is a class invariant kept by resize().
     size_t testCnt = std::max<size_t>(numBuckets >> 10, 1);
 
-    for (size_t i = 0; i < testCnt; ++i) {
-        TTEntry *entry = table[i].entry;
-        for (int j = 0; j < ENTRIES_PER_BUCKET; ++j)
-            cnt += entry[j].depth8 && entry[j].generation8 == generation;
-    }
+    const uint8_t current = generation.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < testCnt; ++i)
+        for (const auto &entry : table[i].entry) {
+            const auto snapshot = entry.readSnapshot();
+            cnt += snapshot.depth8 && snapshot.generation8 == current;
+        }
 
     return int(cnt * 1000 / (ENTRIES_PER_BUCKET * testCnt));
 }

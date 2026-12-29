@@ -48,6 +48,11 @@ constexpr auto defaultRange(T v) -> std::pair<T, T>
 /// the normal resting state - this facility is live, not dead code.
 class TuneMap
 {
+public:
+    /// What tryReadOption() did with an option name and its value.
+    enum class ReadResult { UnknownName, InvalidValue, Updated };
+
+private:
     using PostUpdateHook            = std::function<void()>;
     TuneMap()                       = default;
     TuneMap(const TuneMap &)        = delete;
@@ -103,7 +108,7 @@ class TuneMap
             if constexpr (std::is_enum_v<T>) {
                 using ValType = std::underlying_type_t<T>;
                 ValType newValue;
-                if (is >> newValue) {
+                if (is >> newValue && (is >> std::ws).eof()) {
                     newValue = std::clamp<ValType>(newValue,
                                                    static_cast<ValType>(range.first),
                                                    static_cast<ValType>(range.second));
@@ -118,7 +123,7 @@ class TuneMap
                 // parameters; parse the whole token as a double and round to
                 // the nearest integer, which keeps the sign correct
                 double parsedValue;
-                if (is >> parsedValue) {
+                if (is >> parsedValue && (is >> std::ws).eof()) {
                     // Clamp before narrowing so the conversion to T cannot overflow
                     parsedValue = std::clamp(parsedValue,
                                              static_cast<double>(range.first),
@@ -190,15 +195,14 @@ public:
             e.second->init();
     }
     /// Checks if current option name is a hyper-parameter, if so, read a value
-    /// from the given input stream and return true.
-    static bool tryReadOption(const std::string &name, std::istream &is)
+    /// from the given input stream. The stream must hold the value and nothing
+    /// else, otherwise the parameter is unchanged and the caller reports the error.
+    static ReadResult tryReadOption(const std::string &name, std::istream &is)
     {
         auto it = instance().map.find(name);
-        if (it != instance().map.end()) {
-            it->second->read(is);
-            return true;
-        }
-        return false;
+        if (it == instance().map.end())
+            return ReadResult::UnknownName;
+        return it->second->read(is) ? ReadResult::Updated : ReadResult::InvalidValue;
     }
 };
 

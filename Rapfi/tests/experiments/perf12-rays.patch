@@ -1,0 +1,94 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -207,5 +207,6 @@
+     void                                      dump(AccumulatorDump &out) const;
+     friend std::vector<std::vector<uint16_t>> listTouchedOuterCells(int boardSize);
++    friend std::vector<std::vector<uint16_t>> listOrderedInputCells(int boardSize);
+ #endif
+
+ private:
+@@ -857,8 +858,10 @@
+     // Clip the inputs before expanding their 3x3 footprints. Clipping only the
+     // output of an infinite-board star includes spurious cells near the edges.
+     mark(x, y);
+-    for (int dir = 0; dir < 4; ++dir)
+-        for (int dist = -LineShapeHalf; dist <= LineShapeHalf; ++dist) {
++    // Interleave the rays as in Momoku's Accumulator::move to reduce overlap
++    // between consecutive 3x3 convolution updates.
++    for (int dist = -LineShapeHalf; dist <= LineShapeHalf; ++dist)
++        for (int dir = 0; dir < 4; ++dir) {
+             const int xi = x + dist * DX[dir], yi = y + dist * DY[dir];
+             if (!dist || xi < 0 || xi >= size || yi < 0 || yi >= size)
+                 continue;
+@@ -1195,6 +1198,18 @@
+     }
+     return result;
+ }
++
++std::vector<std::vector<uint16_t>> listOrderedInputCells(int boardSize)
++{
++    Accumulator acc(boardSize);
++    std::vector<std::vector<uint16_t>> result(boardSize * boardSize);
++    for (int i = 0; i < boardSize * boardSize; ++i) {
++        const MovePlan &plan = acc.plans[i];
++        for (int j = 0; j < plan.count; ++j)
++            result[i].push_back(plan.line[j].cell);
++    }
++    return result;
++}
+ #endif
+
+ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
+--- a/eval/mix9svqnnue.h
++++ b/eval/mix9svqnnue.h
+@@ -71,6 +71,8 @@
+ bool dumpAccumulator(const Evaluation::Evaluator &evaluator, Color side, AccumulatorDump &out);
+ /// For each playable square, list the padded output indices in its precomputed plan.
+ std::vector<std::vector<uint16_t>> listTouchedOuterCells(int boardSize);
++/// For each playable square, list the unpadded input cells in plan order, center excluded.
++std::vector<std::vector<uint16_t>> listOrderedInputCells(int boardSize);
+ #endif
+
+ template <class Mapping>
+--- a/tests/mix9svq_acc_tests.cpp
++++ b/tests/mix9svq_acc_tests.cpp
+@@ -485,6 +485,31 @@
+     }
+ }
+
++void test_listOrderedInputCells_allCellsAndSizes_followDistanceMajorOrder()
++{
++    constexpr int DX[4] = {1, 0, 1, 1}, DY[4] = {0, 1, -1, 1};
++    for (int n = 1; n <= MAX_BOARD_SIZE; ++n) {
++        // Act
++        const auto plans = mix9svq::listOrderedInputCells(n);
++
++        assert(plans.size() == size_t(n * n));
++        for (int y = 0; y < n; ++y)
++            for (int x = 0; x < n; ++x) {
++                // Arrange: Momoku's order, distance outer and direction inner.
++                std::vector<uint16_t> expected;
++                for (int dist = -5; dist <= 5; ++dist)
++                    for (int dir = 0; dir < 4; ++dir) {
++                        const int xi = x + dist * DX[dir], yi = y + dist * DY[dir];
++                        if (dist && xi >= 0 && xi < n && yi >= 0 && yi < n)
++                            expected.push_back(uint16_t(yi * n + xi));
++                    }
++
++                // Assert
++                assert(plans[y * n + x] == expected);
++            }
++    }
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // Accumulator
+
+@@ -1050,6 +1075,7 @@
+     RUN_TEST(evaluatePolicy_afterPairedUpdates_matchesFreshReplay);
+     RUN_TEST(test_listTouchedOuterCells_centerStone_touches145Cells);
+     RUN_TEST(test_listTouchedOuterCells_allCellsAndSizes_equalClippedApronUnion);
++    RUN_TEST(test_listOrderedInputCells_allCellsAndSizes_followDistanceMajorOrder);
+     RUN_TEST(test_accumulator_randomMoveUndoTree_stateAndOutputsMatchOracle);
+     RUN_TEST(test_accumulator_longJump_matchesOracle);
+     RUN_TEST(test_clear_afterMoves_restoresExactEmptyState);

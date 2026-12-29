@@ -12,6 +12,8 @@ verify  BENCH with the built-in config (classical AB), BENCH with the network co
 ab      Interleaved pairs under `perf stat`, order swapped on every pair. Workloads: classical, mix,
         mcts1t, mcts1t_free, mcts1t_ren, mcts4t. Prints the ratio of medians and the pair range.
         Refuses to run while another engine, perf or ninja runs (override: --force).
+        For AB, perf counts the whole process including Move Bench. Nodes and NPS cover only
+        Search Bench. See docs/notes/2026-12-26-perf09-node-cost.md before comparing trees.
 
 Both binaries must come from the same preset. How to read the output: docs/process/measurement.md.
 

@@ -18,6 +18,7 @@ With the built-in and network configs `BENCH` runs alpha-beta only. An unchanged
 | `search/mcts/`, policy path | MCTS goldens (both edge-cut settings, all three rules) |
 | VCN | `vc3-std`, `vc2-std` goldens + `tests/vcn_measure.sh` |
 | Shared code (`Board`, `movepick`, `movesort.h`, hash, memory) | all of the above |
+| `game/wincheck.h` | all of the above + [`scripts/search22`](../notes/2026-12-28-search22-five-ply-wins.md#reproduce). All ten cases stayed the same while 5 of 160 Renju searches changed |
 
 Reference values are in [change-process.md](change-process.md) "Regression baselines".
 
@@ -45,6 +46,10 @@ scripts/engine_bench.py verify <base-bin> <new-bin> std-099    # selected cases
   coordinates, self-play and scripts.
 - **Memory:** always send `INFO MAX_MEMORY` in an MCTS experiment. Without it `default_tt_size_kb`
   (32 MB in the shipped configs) is also the MCTS graph limit.
+- **Memory and threads:** with `budgeted_policy_cache` every worker reserves memory before the hash
+  table gets any. In Standard 15×15, 64 MiB leaves a 1 KiB table from four threads on, and 128 MiB
+  leaves 6 MiB with eight ([SEARCH-28](../notes/2026-12-29-search28-multithread-clock.md#the-64-mib-limit-removes-the-hash-table)).
+  Give parallel runs enough memory and write down the table size.
 
 ### Before you explain an MCTS result
 
@@ -81,14 +86,40 @@ scripts/engine_bench.py ab <base-bin> <new-bin> <label> classical:5 mix:5 mcts1t
    A profile trained without `PGO_NET_DIR` made the network 6 to 11 % slower while built-in rose 23 %.
 8. **MCTS-only functions are not in the PGO training** (it runs `BENCH`), so they are optimised as
    cold code. Keep this in mind when an MCTS change shows no gain.
+9. **Label cycles per node by scope.** For AB, `engine_bench.py ab` counts the entire
+   process, including Move Bench. The reported nodes and NPS cover only Search Bench.
+   Report both signatures, total cycles, search time and node counts when trees differ.
+   Measure the search interval separately before attributing a gap to a search operation.
+   The caller can load weights and generate root moves inside `startThinking`.
+   Record the worker separately when excluding that setup. The
+   [PERF-10 harness](../notes/2026-12-27-perf10-ab-node-cost.md#reproduction-and-checks)
+   measures the caller and worker over the same interval and filters cycle samples by both
+   worker TID and timestamps. See the [PERF-09 example](../notes/2026-12-26-perf09-node-cost.md).
+10. **A branch-miss gap of up to about 5% between two builds can be code placement alone.** Six
+    layouts of identical search code ranged from 64.3 to 67.3 M misses, and no difference in cycles
+    was shown ([PERF-14](../notes/2026-12-28-perf14-branch-misses.md)). Before you explain such a gap, run
+    `PERF14_DIR=build/<task> scripts/perf14/pad.py BUILD_DIR 1 2 3 4`. It relinks that build with 16 to
+    64 bytes of padding and checks that only addresses changed. Measure those layouts in the same
+    session. A later source edit may move the code again.
+11. **Check the specific loop before recommending alignment.** Relinking moves many functions
+    together. Record the loop's first and last byte offsets, verify the jump and its target in
+    disassembly, and compare placements with other branches fixed when possible. In the
+    [PERF-14 follow-up](../notes/2026-12-28-perf14-local.md), offset 7 recovered the low miss
+    count on the i7-1165G7. Process misses fell 3.47%, but only three of five pairs used fewer
+    cycles. Use the paired cycle results to decide whether to ship a change.
 
 ## 4. Strength (self-play)
 
 Use the [paired match and replay commands](../instruction/TEST-02-paired-sprt.md#run-and-replay)
 with a predeclared clock, hypotheses and pair cap. Budget for first-move network loading,
-especially both Renju weights. Retain failed runs and their logs separately.
+especially both Renju weights. At 100 ms per turn a grace of 250 ms failed after 101 pairs
+([SEARCH-22](../todo/SEARCH-22-false-five-ply-wins.md#strength)). Use 5,000 ms and report the slow turns with
+`scripts/search22/turns.py`. Retain failed runs and their logs separately.
 
 Needed when search output changes. Not needed when output is identical.
+
+To tune several search parameters together, use [`scripts/spsa.py`](../instruction/TUNE-01-spsa.md#commands)
+with an `AB_TUNING=ON` build. Log the machine load during clocked runs: the game log has no node counts.
 
 - **Openings:** `pbrain-rapfi opengen`, or the user's balanced list. Each opening is played with both
   colours. Depth-filtered random openings were badly balanced.
@@ -97,6 +128,9 @@ Needed when search output changes. Not needed when output is identical.
 - **Match the conditions to the claim.** Rule, threads, time and memory change the answer: SEARCH-05
   tied at 1 thread / 2 s (0.51) and scored 0.81 at 4 threads and 0.95 at 8 s, where the old default
   probably ran out of memory.
+- **Threads and clocks:** with as many search threads as logical CPUs the main thread, which checks the
+  clock, can wait more than 50 ms for a CPU on a desktop. A 30 ms reserve does not cover that
+  ([SEARCH-28](../notes/2026-12-29-search28-multithread-clock.md#low-balances)).
 - **Time forfeits:** the engine sometimes does not answer `START` (open, cause unknown). Exclude the
   whole pair and report how many were excluded.
 - State what was not tested (rules, threads, time control).

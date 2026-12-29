@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "../core/platform.h"
 #include "../core/pos.h"
 #include "../core/types.h"
 
@@ -26,6 +27,7 @@
 #include <string>
 
 class Board;
+struct Bitboard;
 
 namespace Evaluation {
 
@@ -101,6 +103,20 @@ public:
     bool  getComputeFlag(int index) const { return computeFlag[index]; }
     void  setScoreBias(Score bias) { scoreBias = bias; }
     Score score(Pos pos) const { return Score((*this)[pos] * ScoreScale) + scoreBias; }
+
+#ifdef USE_AVX512
+    /// Replace all cell flags and report whether there is any work for the evaluator.
+    bool setCandidateFlags(const Bitboard &candidates);
+
+    /// Only the lanes requested from the evaluator have initialized policy values.
+    __m512i scores(Pos first, __mmask16 mask) const
+    {
+        const auto values = _mm512_maskz_loadu_ps(mask, policy + posToIndex(first));
+        const auto scaled = _mm512_cvttps_epi32(_mm512_mul_ps(values, _mm512_set1_ps(ScoreScale)));
+        const auto biased = _mm512_add_epi32(scaled, _mm512_set1_epi32(scoreBias));
+        return _mm512_srai_epi32(_mm512_slli_epi32(biased, 16), 16);
+    }
+#endif
 
     /// Applies softmax to all computed policy.
     void applySoftmax(PolicyType temp = 1.0f);

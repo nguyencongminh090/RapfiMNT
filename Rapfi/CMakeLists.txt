@@ -132,6 +132,7 @@ option(NO_MULTI_THREADING "Disable multi-threading" OFF)
 option(NO_COMMAND_MODULES "Disable command modules" OFF)
 option(NO_PREFETCH "Disable prefetch in search" OFF)
 option(ENABLE_POLICY_TRAINING "Enable engine-native alpha-beta policy trace collection" OFF)
+option(AB_TUNING "Read selected alpha-beta parameters from the config (scripts/spsa.py only)" OFF)
 
 option(USE_SSE  "Enable SSE2/SSSE3/SSE4.1 instruction" ${DEFAULT_USE_SSE})
 option(USE_AVX2 "Enable AVX2/FMA instruction" ${DEFAULT_USE_AVX2})
@@ -221,6 +222,8 @@ set(CORE_SOURCES
     search/timecontrol.cpp
     search/ab/history.cpp
     search/ab/search.cpp
+    search/ab/tuning.cpp
+    search/ab/winningpv.cpp
     search/mcts/node.cpp
     search/mcts/search.cpp
 
@@ -353,9 +356,12 @@ set(HEADERS
     search/vcn.h
     search/ab/bestthread.h
     search/ab/history.h
+    search/ab/memory.h
     search/ab/parameter.h
     search/ab/searcher.h
+    search/ab/winningpv.h
     search/ab/searchstack.h
+    search/ab/tuning.h
     search/mcts/node.h
     search/mcts/nodetable.h
     search/mcts/reclaim.h
@@ -511,6 +517,9 @@ if(ENABLE_POLICY_TRAINING)
         message(FATAL_ERROR "ENABLE_POLICY_TRAINING requires command modules.")
     endif()
     target_compile_definitions(rapfi PRIVATE POLICY_TRAINING)
+endif()
+if(AB_TUNING)
+    target_compile_definitions(rapfi PRIVATE AB_TUNING)
 endif()
 if(NO_PREFETCH)
     target_compile_definitions(rapfi PRIVATE NO_PREFETCH)
@@ -730,17 +739,27 @@ option(BUILD_TESTS "Build Rapfi unit tests" OFF)
 if(BUILD_TESTS AND NOT EMSCRIPTEN)
     set(TEST_ENGINE_SOURCES ${CORE_SOURCES})
     list(REMOVE_ITEM TEST_ENGINE_SOURCES main.cpp)
+    if(ENABLE_POLICY_TRAINING)
+        list(APPEND TEST_ENGINE_SOURCES tuning/policytrace.cpp)
+    endif()
 
     set(TEST_DRIVER_SOURCES
         tests/testmain.cpp
+        tests/policy_cache_tests.cpp
+        tests/compact_candidates_tests.cpp
         tests/opening_replay.cpp
         tests/generateRootMoves_tests.cpp
+        tests/four_three_tests.cpp
+        tests/wincheck_tests.cpp
+        tests/value_tests.cpp
         tests/analyzeMoves_tests.cpp
         tests/simd_linear_tests.cpp
         tests/vcn_tests.cpp
         tests/movesort_tests.cpp
         tests/razor_tests.cpp
+        tests/null_move_tests.cpp
         tests/bestthread_tests.cpp
+        tests/winningpv_tests.cpp
         tests/mcts_memory_tests.cpp
         tests/mcts_visits_tests.cpp
         tests/mcts_bound_tests.cpp
@@ -749,7 +768,11 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
         tests/mcts_nodetable_tests.cpp
         tests/mcts_reclaim_tests.cpp
         tests/gomocup_tests.cpp
+        tests/game_clock_tests.cpp
+        tests/hashtable_tests.cpp
         tests/ab_hotpath_tests.cpp
+        tests/ab_history_tests.cpp
+        tests/ab_tuning_tests.cpp
         tests/board_move_mcts_path_tests.cpp
         tests/mem_alignment_tests.cpp
         tests/mix9svq_vq_tests.cpp
@@ -799,6 +822,15 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
     add_test(NAME rapfi_tests COMMAND rapfi_tests)
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME search25_replay
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_search25_replay.py")
+        add_test(NAME first_turn
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                "RAPFI_ENGINE=$<TARGET_FILE:rapfi>"
+                "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_first_turn.py")
         add_test(NAME opening_books
             COMMAND "${CMAKE_COMMAND}" -E env
                 "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
@@ -806,12 +838,36 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
                 "RAPFI_ENGINE=$<TARGET_FILE:rapfi>"
                 "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_openings.py")
         if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
+            add_test(NAME momoku_replay
+                COMMAND "${CMAKE_COMMAND}" -E env
+                    "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_momoku_replay.py")
+            add_test(NAME search25_books
+                COMMAND "${CMAKE_COMMAND}" -E env
+                    "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_search25_books.py")
             add_test(NAME paired_match
                 COMMAND "${CMAKE_COMMAND}" -E env
                     "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
                     "RAPFI_TESTS=$<TARGET_FILE:rapfi_tests>"
                     "RAPFI_ENGINE=$<TARGET_FILE:rapfi>"
                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_paired_match.py")
+            add_test(NAME spsa
+                COMMAND "${CMAKE_COMMAND}" -E env
+                    "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                    "RAPFI_TESTS=$<TARGET_FILE:rapfi_tests>"
+                    "RAPFI_ENGINE=$<TARGET_FILE:rapfi>"
+                    "RAPFI_AB_TUNING=${AB_TUNING}"
+                    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spsa.py")
+            add_test(NAME spsa_tools
+                COMMAND "${CMAKE_COMMAND}" -E env
+                    "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                    "RAPFI_TESTS=$<TARGET_FILE:rapfi_tests>"
+                    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spsa_tools.py")
+            add_test(NAME tune_backup
+                COMMAND "${CMAKE_COMMAND}" -E env
+                    "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+                    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tune_backup.py")
             if(UNIX)
                 add_test(NAME momoku_tools
                     COMMAND "${CMAKE_COMMAND}" -E env

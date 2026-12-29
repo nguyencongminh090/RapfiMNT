@@ -1,0 +1,706 @@
+diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-12-28 01:03:19.398490056 +0700
++++ b/CMakeLists.txt	2026-12-28 01:03:19.399334750 +0700
+@@ -846,3 +846,13 @@
+         endif()
+     endif()
+ endif()
++
++if(BUILD_TESTS)
++    add_executable(probe ${TEST_ENGINE_SOURCES} tests/probe_main.cpp)
++    target_compile_definitions(probe PRIVATE ${_rapfi_defs})
++    if(_rapfi_opts)
++        target_compile_options(probe PRIVATE ${_rapfi_opts})
++    endif()
++    target_compile_options(probe PRIVATE -UNDEBUG)
++    target_link_libraries(probe PRIVATE cpptoml cxxopts lz4 simde flat.hpp zip libnpy BS_thread_pool pthread atomic)
++endif()
+diff -ruN a/game/movegen.cpp b/game/movegen.cpp
+--- a/game/movegen.cpp	2026-12-28 01:03:19.406718848 +0700
++++ b/game/movegen.cpp	2026-12-28 01:03:19.407771473 +0700
+@@ -21,6 +21,7 @@
+ #include "board.h"
+ #include "pattern.h"
+ #include "scopedmove.h"
++#include "probe.h"
+ 
+ #include <algorithm>
+ #include <optional>
+@@ -540,6 +541,22 @@
+ template <Rule R>
+ Pos findB4InLine(const Board &board, Color oppo, Pos b4Pos, int dir)
+ {
++    if constexpr (R == FREESTYLE) {
++        Pos good = b4Pos + freestyleFourCompletionOffsetUp(board, b4Pos, oppo, dir) * DIRECTION[dir];
++        if (Probe::on) {
++            Pos p = b4Pos; Pos old = Pos::NONE; int i = 0;
++            for (; i < MaxFindDist; i++) { p -= DIRECTION[dir];
++                if (board.get(p) == oppo) continue;
++                if (board.get(p) == EMPTY && (board.pattern(p, oppo, dir) == B4 || board.pattern(p, oppo, dir) == B4S)) old = p;
++                break; }
++            if (!old) old = good;   // the forward scan is unambiguous
++            bool five; { ScopedSwitchSide side(board, oppo); ScopedMove<R, Board::MoveType::NO_EVAL> probe(board, b4Pos);
++                         five = board.pattern(old, oppo, dir) == F5; }
++            auto &pc = Probe::C[R]; pc.b4calls++; pc.b4both += old != good; pc.b4wrong += !five;
++            if (!five) Probe::record(R, board, 3, b4Pos, old);
++        }
++        if (Probe::useNew) return good;
++    }
+     // F4 in Renju is judged as OL, but it should be a valid defence
+     auto checkRenjuF4 = [dir, &board](Pos pos) {
+         auto      lineKey = board.getKeyAt<Rule::STANDARD>(pos, dir);
+diff -ruN a/game/probe.h b/game/probe.h
+--- a/game/probe.h	1970-01-01 08:00:00.000000000 +0800
++++ b/game/probe.h	2026-12-28 01:03:19.414595259 +0700
+@@ -0,0 +1,36 @@
++#pragma once
++#include "board.h"
++#include "wincheck.h"
++#include "wincheck_up.h"
++#include <cstdint>
++#include <unordered_set>
++#include <vector>
++namespace Probe {
++struct Rec { Rule rule; Color stm; int kind; std::vector<Pos> hist; Pos a, b; };
++struct Counters {
++    uint64_t calls, claim5, diff, b4calls, b4wrong, b4both;
++    uint64_t nulls, nullStaleH, nullStaleE;            // stale own pattern left in a pass frame
++    uint64_t futReads, futPassReads, futChanged;       // step 8
++    uint64_t lmrReads, lmrPassReads, lmrChanged;       // continuous-attack LMR
++    uint64_t extReads, extPassReads, extChanged;       // repeated-four extension
++    uint64_t qvcfReads, qvcfPassReads, qvcfChanged;    // QVCF picker
++    uint64_t lossRootCalls;
++};
++extern Counters C[RULE_NB];
++extern std::vector<Rec> recs;
++extern std::unordered_set<uint64_t> seen;
++extern bool useNew, on;
++extern size_t cap;
++void record(Rule r, const Board &b, int kind, Pos p, Pos q);
++template <Rule R> inline Value qwc(const Board &board, int ply, Value beta, bool vcfOnly)
++{
++    Value o = quickWinCheck<R>(board, ply, beta, vcfOnly);
++    if (!on) return useNew ? quickWinCheckUp<R>(board, ply, beta, vcfOnly) : o;
++    Value n = quickWinCheckUp<R>(board, ply, beta, vcfOnly);
++    C[R].calls++;
++    if (o == mate_in(ply + 5)) C[R].claim5++;
++    if (o != n) { C[R].diff++; record(R, board, o != VALUE_ZERO ? 0 : 1, Pos::NONE, Pos::NONE); }
++    else if (o == mate_in(ply + 5) && C[R].claim5 % 4096 == 1) record(R, board, 2, Pos::NONE, Pos::NONE);
++    return useNew ? n : o;
++}
++}
+diff -ruN a/game/wincheck_up.h b/game/wincheck_up.h
+--- a/game/wincheck_up.h	1970-01-01 08:00:00.000000000 +0800
++++ b/game/wincheck_up.h	2026-12-28 01:03:19.420029923 +0700
+@@ -0,0 +1,193 @@
++/*
++ *  Rapfi, a Gomoku/Renju playing engine supporting piskvork protocol.
++ *  Copyright (C) 2022  Rapfi developers
++ *
++ *  This program is free software: you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation, either version 3 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include "../core/pos.h"
++#include "../core/types.h"
++#include "board.h"
++#include "scopedmove.h"
++
++inline bool g_narrowForbid = false;
++
++/// A Black foul point can become a counter-four only if some direction already makes a four there.
++inline bool forbidPointWithFour(const Board &board)
++{
++    FOR_EVERY_EMPTY_POS(&board, pos)
++    if (board.pattern4(pos, BLACK) == FORBID)
++        for (int dir = 0; dir < 4; dir++)
++            if (board.pattern(pos, BLACK, dir) >= B4)
++                return true;
++    return false;
++}
++
++/// Line pattern at an offset from a hypothetical Freestyle attack on an empty square.
++inline Pattern2x
++freestylePatternAfterAttackUp(const Board &board, Pos pos, Color self, int dir, int offset)
++{
++    constexpr int radius = PatternConfig::HalfLineLen<FREESTYLE>;
++    uint64_t      line = board.getKeyAt<FREESTYLE>(pos, dir) ^ (uint64_t(1 + self) << (2 * radius));
++    return PatternConfig::lookupPattern<FREESTYLE>(rotr(line, 2 * offset));
++}
++
++/// Offset of the unique five-completing reply on the block-four line of a Freestyle four-three.
++inline int freestyleFourCompletionOffsetUp(const Board &board, Pos pos, Color self, int dir)
++{
++    auto candidate = [&](int step) {
++        for (int i = 1; i <= PatternConfig::HalfLineLen<FREESTYLE>; i++) {
++            int   offset = i * step;
++            Pos   reply  = pos + offset * DIRECTION[dir];
++            Color piece  = board.get(reply);
++            if (piece != self)
++                return piece == EMPTY && board.pattern(reply, self, dir) >= B4 ? offset : 0;
++        }
++        return 0;
++    };
++
++    // Both rays can contain a four before the attack. Only one completes this five.
++    int left = candidate(-1), right = candidate(1);
++    assert(left || right);
++    if (left && (!right || freestylePatternAfterAttackUp(board, pos, self, dir, left)[self] == F5))
++        return left;
++    return right;
++}
++
++/// A freestyle four-three has one block-four line and a unique winning completion on it.
++/// Only that direction changes at the forced reply when the attacker plays the four-three.
++inline bool freestyleFourThreeHasCounterFourUp(const Board &board, Pos pos, Color self)
++{
++    for (int dir = 0; dir < 4; dir++) {
++        Pattern threat = board.pattern(pos, self, dir);
++        if (threat != B4 && threat != B4S)
++            continue;
++
++        int offset = freestyleFourCompletionOffsetUp(board, pos, self, dir);
++        Pos reply  = pos + offset * DIRECTION[dir];
++        if (board.pattern4(reply, ~self) < E_BLOCK4)
++            return false;
++        if (board.pattern(reply, ~self, dir) < B4
++            || freestylePatternAfterAttackUp(board, pos, self, dir, offset)[~self] >= B4)
++            return true;
++        for (int other = 0; other < 4; other++)
++            if (other != dir && board.pattern(reply, ~self, other) >= B4)
++                return true;
++        return false;
++    }
++    assert(false && "four-three has no winning completion");
++    return true;
++}
++
++/// Statically detect a forced win or loss for the side to move from the pattern counts the board
++/// already maintains, without searching. Cheap enough to call at every node.
++/// @param board The board state of a position to check.
++/// @param ply The current search ply, used to encode mate distance into the returned value.
++/// @param beta Current beta value (alpha-beta only). Lets Renju skip the deeper, more expensive
++///     mate types unless detecting one could still raise beta.
++/// @return VALUE_ZERO when nothing conclusive is found. Otherwise a mate score (>= VALUE_MATE or
++///     <= -VALUE_MATE) whose magnitude encodes the number of plies to the end of the game.
++template <Rule R>
++inline Value quickWinCheckUp(const Board &board, int ply, Value beta = VALUE_INFINITE, bool vcfOnly = false)
++{
++    Color self = board.sideToMove(), oppo = ~self;
++
++    // We complete a five with this move.
++    if (board.p4Count(self, A_FIVE))
++        return mate_in(ply + 1);
++
++    // Opponent threatens a five next move: we can parry a single one, but two or more is a loss.
++    switch (board.p4Count(oppo, A_FIVE)) {
++    case 0: break;
++    case 1: return VALUE_ZERO;
++    default: return mated_in(ply + 2);
++    }
++
++    // A flex four is an unstoppable double threat: we win in two of our moves.
++    if (board.p4Count(self, B_FLEX4))
++        return mate_in(ply + 3);
++
++    // Each square counts only under its strongest pattern. A forced block can
++    // make a flex four or a double four even when there are no single fours.
++    auto mayHaveCounterFour = [&]() {
++        return board.p4Count(oppo, B_FLEX4) || board.p4Count(oppo, C_BLOCK4_FLEX3)
++               || board.p4Count(oppo, D_BLOCK4_PLUS) || board.p4Count(oppo, E_BLOCK4)
++               // In Renju a provisional foul can hide a legal Black counter-four.
++               || (R == Rule::RENJU && oppo == BLACK && board.p4Count(BLACK, FORBID)
++                   && (!g_narrowForbid || forbidPointWithFour(board)));
++    };
++
++    // NOTE: a symmetric "opponent has flex four on multiple lines and we have nothing above a
++    // block four, so we lose in three" rule is intentionally absent. The pattern counts cannot
++    // distinguish two flex fours sharing one line from two on different lines, so this check
++    // would misfire on the shared-line case; detecting it is left to the search.
++
++    // Check the deeper, costlier mate types only for Freestyle/Standard, or in Renju when
++    // detecting one could still raise beta.
++    if (R != Rule::RENJU || mate_in(ply + 5) >= beta) {
++        // C_BLOCK4_FLEX3 winning type: a block four that simultaneously makes a flex three.
++        if (int c_count = board.p4Count(self, C_BLOCK4_FLEX3)) {
++            if ((R != Rule::RENJU || self == WHITE) && !mayHaveCounterFour())
++                return mate_in(ply + 5);
++
++            // Otherwise play out each C_BLOCK4_FLEX3 candidate and check statically whether the
++            // opponent's forced block-five reply also defends the follow-up flex three.
++            FOR_EVERY_CAND_POS(&board, pos)
++            {
++                if (board.pattern4(pos, self) != C_BLOCK4_FLEX3)
++                    continue;
++
++                if constexpr (R == Rule::FREESTYLE) {
++                    if (!freestyleFourThreeHasCounterFourUp(board, pos, self))
++                        return mate_in(ply + 5);
++                }
++                else {
++                    ScopedMove<R> probe(board, pos);
++                    Pos           defendMove = board.stateInfo().lastPattern4(self, A_FIVE);
++                    Pattern4      defendP4   = board.pattern4(defendMove, oppo);
++                    bool          hasDefend  = defendP4 >= E_BLOCK4;
++                    if constexpr (R == Rule::RENJU) {
++                        // A legal false double three need not threaten a four.
++                        if (defendP4 == FORBID) {
++                            for (int dir = 0; dir < 4; ++dir)
++                                if (board.pattern(defendMove, oppo, dir) >= B4) {
++                                    hasDefend = !board.checkForbiddenPoint(defendMove);
++                                    break;
++                                }
++                        }
++                    }
++                    // In Renju the flex three may rely on a follow-up flex four that is itself
++                    // forbidden, making this C move a false threat.
++                    bool isFakeCMove = R == Rule::RENJU && board.p4Count(self, B_FLEX4) == 0;
++                    if (!hasDefend && !isFakeCMove)
++                        return mate_in(ply + 5);
++                }
++
++                if (--c_count == 0)
++                    goto check_flex3_2x;
++            }
++        }
++
++    check_flex3_2x:
++        // F_FLEX3_2X winning type: a double flex three is unstoppable if the opponent has no
++        // block-four or flex-four reply to interrupt it first.
++        if (!vcfOnly && board.p4Count(self, F_FLEX3_2X) && !mayHaveCounterFour())
++            return mate_in(ply + 5);
++    }
++
++    return VALUE_ZERO;
++}
++
+diff -ruN a/search/ab/search.cpp b/search/ab/search.cpp
+--- a/search/ab/search.cpp	2026-12-28 01:03:19.425511703 +0700
++++ b/search/ab/search.cpp	2026-12-28 01:03:19.426178619 +0700
+@@ -48,6 +48,9 @@
+ #include <random>
+ #include <tuple>
+ 
++#include "../../game/probe.h"
++static inline Pattern4 effP4(const Search::AB::SearchStack *f, Color c)
++{ return f->currentMove == Pos::PASS ? NONE : f->moveP4[c]; }
+ using namespace Search;
+ using namespace Search::AB;
+ 
+@@ -1249,6 +1252,11 @@
+     }
+ 
+     // Decrease reduction for continuous attack (~5 elo)
++    if (Probe::on && !oppo4 && (ss->moveP4[self] >= H_FLEX3 || mt.distSelf <= 4 && ss->moveP4[self] >= J_FLEX2_2X)) {
++        auto &pc = Probe::C[Rule]; pc.lmrReads++;
++        if ((ss - 2)->currentMove == Pos::PASS) pc.lmrPassReads++;
++        pc.lmrChanged += ((ss - 2)->moveP4[self] >= H_FLEX3) != (effP4(ss - 2, self) >= H_FLEX3);
++    }
+     if (!oppo4 && (ss - 2)->moveP4[self] >= H_FLEX3
+         && (ss->moveP4[self] >= H_FLEX3 || mt.distSelf <= 4 && ss->moveP4[self] >= J_FLEX2_2X))
+         r -= CONTINUOUS_ATTACK_EXT;
+@@ -1436,7 +1444,7 @@
+             return Evaluation::evaluate<Rule>(board, alpha, beta);
+ 
+         // Check for immediate winning
+-        if ((value = quickWinCheck<Rule>(board, ss->ply, beta)) != VALUE_ZERO) {
++        if ((value = Probe::qwc<Rule>(board, ss->ply, beta, false)) != VALUE_ZERO) {
+             // Do not return mate that longer than maxMoves option
+             if (board.nonPassMoveCount() + mate_step(value, ss->ply) > options.maxMoves)
+                 value = getDrawValue(board, options, ss->ply);
+@@ -1542,6 +1550,12 @@
+         && beta > VALUE_MATED_IN_MAX_PLY) {                // Confirm non-losing move exists
+         const Value futilityValue =
+             eval - futilityMargin<Rule>(depth - 1, cutNode && !ttHit, improvement > 0);
++        if (futilityValue >= beta && Probe::on) {
++            auto &pc = Probe::C[Rule]; pc.futReads++;
++            if ((ss - 2)->currentMove == Pos::PASS || (ss - 4)->currentMove == Pos::PASS) pc.futPassReads++;
++            pc.futChanged += trustsFutility(board.p4Count(oppo, C_BLOCK4_FLEX3), (ss - 2)->moveP4[self], (ss - 4)->moveP4[self])
++                          != trustsFutility(board.p4Count(oppo, C_BLOCK4_FLEX3), effP4(ss - 2, self), effP4(ss - 4, self));
++        }
+         if (futilityValue >= beta
+             && trustsFutility(board.p4Count(oppo, C_BLOCK4_FLEX3),
+                               (ss - 2)->moveP4[self],
+@@ -1556,6 +1570,9 @@
+         && ss->staticEval >= beta + nullMoveMargin<Rule>(depth)) {
+         Depth r         = nullMoveReduction<Rule>(depth);
+         ss->currentMove = Pos::PASS;
++        if (Probe::on) { auto &pc = Probe::C[Rule]; pc.nulls++;
++            pc.nullStaleH += ss->moveP4[self] >= H_FLEX3; pc.nullStaleE += ss->moveP4[self] >= E_BLOCK4; }
++        if (Probe::useNew) ss->moveP4[BLACK] = ss->moveP4[WHITE] = NONE;
+ 
+         (ss + 1)->numNullMoves++;
+         TT.prefetch(board.zobristKeyAfter(Pos::PASS));  // pre-make: see Step 14
+@@ -1892,6 +1909,9 @@
+         if (likelyFailHigh && move != Pos::PASS) {
+             if (ss->moveP4[self] >= E_BLOCK4) {
+                 // If we failed high for two continous E_BLOCK4 moves, extend rather than reduce
++                if (Probe::on) { auto &pc = Probe::C[Rule]; pc.extReads++;
++                    if ((ss - 2)->currentMove == Pos::PASS) pc.extPassReads++;
++                    pc.extChanged += ((ss - 2)->moveP4[self] >= E_BLOCK4) != (effP4(ss - 2, self) >= E_BLOCK4); }
+                 if ((ss - 2)->moveP4[self] >= E_BLOCK4)
+                     extension += 1.0f;
+             }
+@@ -2287,7 +2307,7 @@
+         return Evaluation::evaluate<Rule>(board, alpha, beta);
+ 
+     // Check for immediate winning (the VC4 attacker counts only wins made of fours)
+-    if ((value = quickWinCheck<Rule>(board, ss->ply, beta, vcfOnly)) != VALUE_ZERO) {
++    if ((value = Probe::qwc<Rule>(board, ss->ply, beta, vcfOnly)) != VALUE_ZERO) {
+         // Do not return mate that longer than maxMoves option
+         if (board.nonPassMoveCount() + mate_step(value, ss->ply) > thisThread->options().maxMoves)
+             value = getDrawValue(board, thisThread->options(), ss->ply);
+@@ -2396,6 +2416,10 @@
+     DeferredPolicyTrace deferredPolicyTrace;
+     bool                policyTraceInitialized = false;
+ #endif
++    if (Probe::on) { auto &pc = Probe::C[Rule]; pc.qvcfReads++;
++        if ((ss - 2)->currentMove == Pos::PASS || (ss - 4)->currentMove == Pos::PASS) pc.qvcfPassReads++;
++        pc.qvcfChanged += ((ss - 2)->moveP4[self] >= D_BLOCK4_PLUS && (ss - 4)->moveP4[self] >= D_BLOCK4_PLUS)
++                       != (effP4(ss - 2, self) >= D_BLOCK4_PLUS && effP4(ss - 4, self) >= D_BLOCK4_PLUS); }
+     MovePicker mp(
+         Rule,
+         board,
+diff -ruN a/search/movepick.cpp b/search/movepick.cpp
+--- a/search/movepick.cpp	2026-12-28 01:03:19.431440035 +0700
++++ b/search/movepick.cpp	2026-12-28 01:08:10.927858998 +0700
+@@ -28,6 +28,7 @@
+ #include "searchthread.h"
+ 
+ #include <algorithm>
++#include <vector>
+ #include <array>
+ #include <limits>
+ #include <cstddef>
+@@ -848,10 +849,19 @@
+                        : run(std::false_type {}, std::false_type {});
+ }
+ 
++namespace PolicyProbe { uint64_t calls, hits[3]; size_t size[3] = {1024, 16384, 262144}; std::vector<uint64_t> t[3] = {std::vector<uint64_t>(1024), std::vector<uint64_t>(16384), std::vector<uint64_t>(262144)}; }
++
+ /// Generate and score ordinary evaluator candidates in generation order, returning the move
+ /// that will land at moves[0] after fastPartialSort(..., 0, ScoreComparator{}).
+ ScoredMove *MovePicker::generateEvaluatorMain(Evaluation::Evaluator *evaluator)
+ {
++    {   // probe: would a direct-mapped per-root cache of raw policy scores hit?
++        PolicyProbe::calls++;
++        const uint64_t k = board.zobristKey() ^ (board.sideToMove() == BLACK ? 0 : 0x9E3779B97F4A7C15ull);
++        const auto     c = board.candidateIterSet();
++        uint64_t       h = k; for (auto w : c.words) h = (h ^ w) * 0xff51afd7ed558ccdull, h ^= h >> 32;
++        for (int i = 0; i < 3; i++) { auto &e = PolicyProbe::t[i][k & (PolicyProbe::size[i] - 1)]; PolicyProbe::hits[i] += e == h; e = h; }
++    }
+     using Evaluation::PolicyBuffer;
+     const Color  self = board.sideToMove();
+     PolicyBuffer policy(board.size());
+diff -ruN a/tests/probe_main.cpp b/tests/probe_main.cpp
+--- a/tests/probe_main.cpp	1970-01-01 08:00:00.000000000 +0800
++++ b/tests/probe_main.cpp	2026-12-28 01:08:10.927007838 +0700
+@@ -0,0 +1,296 @@
++// Diagnostic driver for docs/notes/2026-12-28-momoku-upstream-review.md, not part of the engine.
++// It compares the local static win check with the upstream one inside real searches and settles
++// every disagreement with an exhaustive five-ply solver that uses its own board and its own five
++// detection (only Renju foul legality comes from the engine).
++//
++//   probe check  <positions> <nodes>                show, solve and search every listed position
++//   probe search <positions> <nodes> s3 <seconds>   search them, then solve the disagreements
++//   probe gen    <rule 0|1|2> <seed> s3 <seconds>   the same on random legal move sequences
++//   probe lines                                     exhaustive line check behind NARROW=1
++//
++// NARROW=1 replaces upstream's Renju foul guard with the narrower one (g_narrowForbid). Run it in a
++// directory that holds config.toml and the weights. A position line is "rule 15 x,y x,y ...".
++#include "../command/command.h"
++#include "../config.h"
++#include "../core/iohelper.h"
++#include "../game/probe.h"
++#include "../game/movegen.h"
++#include "../search/movepick.h"
++#include "../search/hashtable.h"
++#include "../search/searchconfig.h"
++#include "../search/searchengine.h"
++#include "../search/searchthread.h"
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <memory>
++#include <random>
++#include <sstream>
++namespace Probe {
++Counters C[RULE_NB]; std::vector<Rec> recs; std::unordered_set<uint64_t> seen;
++bool useNew = false, on = false; size_t cap = 4000;
++void record(Rule r, const Board &b, int kind, Pos p, Pos q)
++{
++    if (recs.size() >= cap) return;
++    uint64_t k = b.zobristKey() * 31 + kind;
++    if (!seen.insert(k).second) return;
++    Rec x {r, b.sideToMove(), kind, {}, p, q};
++    for (int i = 0; i < b.ply(); i++) x.hist.push_back(b.getHistoryMove(i));
++    recs.push_back(std::move(x));
++}
++}
++using clk = std::chrono::steady_clock;
++
++struct Solver {
++    static constexpr int W = 32;
++    int n; Rule rule; std::unique_ptr<Board> eb; uint8_t c[W * W]; std::vector<int> cells; uint64_t work = 0;
++    static constexpr int D[4] = {1, W, W + 1, W - 1};
++    Solver(Rule r, int n, const std::vector<Pos> &hist) : n(n), rule(r)
++    {
++        memset(c, 2, sizeof c);
++        for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) { c[at(x, y)] = 3; cells.push_back(at(x, y)); }
++        eb = std::make_unique<Board>(n, CandidateRange::FULL_BOARD); eb->newGame(rule);
++        for (Pos p : hist) { if (p != Pos::PASS) c[at(p.x(), p.y())] = uint8_t(eb->sideToMove()); eb->move(rule, p); }
++    }
++    static int at(int x, int y) { return (y + 5) * W + x + 5; }
++    static Pos pos(int p) { return Pos(p % W - 5, p / W - 5); }
++    bool exact(int s) const { return rule == STANDARD || (rule == RENJU && s == BLACK); }
++    int run(int p, int d, int s) const { int k = 0; while (c[p += d] == s) k++; return k; }
++    bool fiveDir(int p, int d, int s) const { int L = 1 + run(p, d, s) + run(p, -d, s); return exact(s) ? L == 5 : L >= 5; }
++    bool five(int p, int s) const { for (int d : D) if (fiveDir(p, d, s)) return true; return false; }
++    bool legal(int p, int s) const
++    {
++        if (rule != RENJU || s != BLACK || five(p, s)) return true;
++        Pos q = pos(p);
++        return !(eb->pattern4(q, BLACK) == FORBID && eb->checkForbiddenPoint(q));
++    }
++    void place(int p, int s) { c[p] = uint8_t(s); if (rule == RENJU) { assert(eb->sideToMove() == s); eb->move<RENJU, Board::MoveType::NO_EVAL>(pos(p)); } work++; }
++    void undo(int p) { c[p] = 3; if (rule == RENJU) eb->undo<RENJU, Board::MoveType::NO_EVAL>(); }
++    int allFives(int s, int *out) const { int k = 0; for (int p : cells) if (c[p] == 3 && five(p, s)) { out[k++] = p; if (k == 8) break; } return k; }
++    int fivesThrough(int m, int s, int *out) const
++    {
++        int k = 0;
++        for (int d : D) for (int sg : {1, -1}) { int q = m;
++            for (int i = 1; i <= 4; i++) { q += sg * d; if (c[q] == s) continue; if (c[q] != 3) break; if (fiveDir(q, d, s)) out[k++] = q; } }
++        return k;
++    }
++    // s to move, s has no five on the board; f are the opponent's five squares. Exact win in three plies.
++    bool mate3(int s, const int *f, int nf)
++    {
++        if (nf >= 2) return false;
++        int g[32];
++        auto test = [&](int m) {
++            if (!legal(m, s)) return false;
++            // cheap reject: a four needs three own stones within reach on one line
++            bool near = false;
++            for (int d : D) { int k = 0; for (int i = -4; i <= 4; i++) k += i && c[m + i * d] == s; if (k >= 3) { near = true; break; } }
++            if (!near) return false;
++            place(m, s); int k = fivesThrough(m, s, g);
++            bool ok = k >= 2 || (k == 1 && !legal(g[0], !s));
++            undo(m); return ok;
++        };
++        if (nf == 1) return test(f[0]);
++        for (int m : cells) if (c[m] == 3 && test(m)) return true;
++        return false;
++    }
++    bool replyRefutes(int s, int r)   // the defender (!s) plays r; true if s has no win in three plies left
++    {
++        int o = !s; if (!legal(r, o)) return false;
++        place(r, o); int f[32]; int nf = fivesThrough(r, o, f);
++        bool win = false; int own[8];
++        win = allFives(s, own) > 0 || mate3(s, f, nf);
++        undo(r); return !win;
++    }
++    // exact: does s (to move) force a win within five plies?
++    bool mate5(int s, int *best = nullptr)
++    {
++        int own[8], f[8], g[32]; int o = !s;
++        if (allFives(s, own)) { if (best) *best = own[0]; return true; }
++        int nf = allFives(o, f); if (nf >= 2) return false;
++        std::vector<int> killers;
++        for (int m : cells) {
++            if (c[m] != 3 || (nf == 1 && m != f[0]) || !legal(m, s)) continue;
++            place(m, s); int k = fivesThrough(m, s, g); bool win;
++            if (k >= 2) win = true;
++            else if (k == 1) win = !legal(g[0], o) || !replyRefutes(s, g[0]);
++            else {
++                win = true;
++                for (int r : killers) if (c[r] == 3 && replyRefutes(s, r)) { win = false; break; }
++                if (win) for (int r : cells) if (c[r] == 3 && replyRefutes(s, r)) { win = false; killers.insert(killers.begin(), r); break; }
++            }
++            undo(m);
++            if (win) { if (best) *best = m; return true; }
++        }
++        return false;
++    }
++};
++struct Entry { Rule rule; int size; std::vector<Pos> moves; };
++static std::vector<Entry> load(const char *path)
++{
++    std::vector<Entry> v; std::ifstream in(path); std::string line;
++    while (std::getline(in, line)) {
++        std::istringstream is(line); int r, n; if (!(is >> r >> n)) continue;
++        Entry e {Rule(r), n, {}}; int x, y; char ch; while (is >> x >> ch >> y) e.moves.push_back(Pos(x, y));
++        v.push_back(e);
++    }
++    return v;
++}
++static std::string show(const Probe::Rec &r)
++{
++    std::string s; for (Pos p : r.hist) { if (!s.empty()) s += ' '; s += p == Pos::PASS ? "pass" : std::to_string(p.x()) + "," + std::to_string(p.y()); } return s;
++}
++static const char *RN[3] = {"freestyle", "standard", "renju"};
++struct Out { Value v; Pos m; uint64_t nodes; };
++static Out think(const Entry &e, uint64_t nodes, int depth, CandidateRange cr)
++{
++    Board b(e.size, cr); b.newGame(e.rule); for (Pos p : e.moves) b.move(e.rule, p);
++    Search::SearchOptions o; o.infoMode = Search::SearchOptions::INFO_NONE; o.disableOpeningQuery = true;
++    o.rule = {e.rule, GameRule::FREEOPEN}; o.maxNodes = nodes; if (depth) o.maxDepth = depth;
++    Search::Engine.clear(true); Search::Engine.startThinking(b, o, false); Search::Engine.waitForIdle();
++    auto &rm = Search::Engine.main()->rootMoves;
++    return {rm.empty() ? VALUE_NONE : rm[0].value, rm.empty() ? Pos(Pos::NONE) : rm[0].pv[0], Search::Engine.nodesSearched()};
++}
++namespace Search { namespace PolicyProbe { extern uint64_t calls, hits[3]; extern std::vector<uint64_t> t[3]; } } namespace PolicyProbe = Search::PolicyProbe;
++// Exhaustive line check behind the narrow foul guard. For every 15-cell line without a Black five
++// point: if Black can make a legal-length four on it, now or after one more White stone, does some
++// empty cell of the original line already carry a direction pattern of B4 or better? White stones
++// act as walls for Black, so shorter lines are included.
++static int lineProof()
++{
++    constexpr int N = 15; uint64_t total = 0, open = 0, fours = 0, bad = 0, badNow = 0; int c[N + 12]; std::fill(c, c + N + 12, 0);
++    int *l = c + 6;   // 0 wall, 1 white, 2 black, 3 empty
++    auto run = [&](int e) { int k = 1; for (int i = e - 1; l[i] == 2; i--) k++; for (int i = e + 1; l[i] == 2; i++) k++; return k; };
++    auto makesFour = [&](int e) {
++        if (l[e] != 3 || run(e) >= 5) return false;
++        l[e] = 2; bool four = false;
++        for (int f = std::max(0, e - 4); f <= std::min(N - 1, e + 4) && !four; f++)
++            if (l[f] == 3 && run(f) == 5) { l[f] = 2; int a = std::min(e, f), b = std::max(e, f); bool joined = true; for (int i = a; i <= b; i++) joined &= l[i] == 2; l[f] = 3; four = joined; }
++        l[e] = 3; return four;
++    };
++    for (uint64_t code = 0; code < 14348907ull; code++) {
++        uint64_t k = code; int blacks = 0;
++        for (int i = 0; i < N; i++, k /= 3) { l[i] = 1 + int(k % 3); blacks += l[i] == 2; }
++        if (blacks < 3) continue;
++        total++; bool has = false, five = false;
++        for (int e = 0; e < N && !five; e++) if (l[e] == 3) {
++            uint64_t key = 0; for (int o = -5; o <= 5; o++) key |= uint64_t(e + o < 0 || e + o >= N ? 0 : l[e + o]) << (2 * (5 + o));
++            Pattern q = PatternConfig::lookupPattern<RENJU>(key).patBlack; five |= q == F5; has |= q >= B4;
++        }
++        if (five || has) { fours += has && !five; continue; }
++        open++;
++        bool now = false, later = false;
++        for (int e = 0; e < N && !now; e++) now = makesFour(e);
++        for (int w = 0; w < N && !now && !later; w++) if (l[w] == 3) { l[w] = 1; for (int e = 0; e < N && !later; e++) later = makesFour(e); l[w] = 3; }
++        badNow += now; bad += now || later;
++        if ((now || later) && bad <= 5) { for (int i = 0; i < N; i++) putchar(" OX_"[l[i]]); printf("  %s\n", now ? "four available now" : "four after one White stone"); }
++    }
++    printf("lines with 3+ Black stones %llu, with a four cell %llu, without %llu, missed fours %llu (now %llu)\n", (unsigned long long)total, (unsigned long long)fours, (unsigned long long)open, (unsigned long long)bad, (unsigned long long)badNow);
++    return bad != 0;
++}
++int main(int argc, char **argv)
++{
++    g_narrowForbid = getenv("NARROW") != nullptr;
++    if (argc > 1 && !strcmp(argv[1], "lines")) return lineProof();
++    std::string mode = argv[1]; const char *file = argv[2]; uint64_t nodes = argc > 3 ? atoll(argv[3]) : 0;
++    bool full = argc > 4 && !strcmp(argv[4], "full");
++    char *fake[] = {argv[0]}; Command::CommandLine::init(1, fake);
++    if (!Command::loadConfig()) return 1;
++    Config::GeneralCfg.messageMode = MsgMode::NONE;
++    Search::Engine.setNumThreads(1); Search::Engine.searcher()->setMemoryLimit(16 * 1024);
++    auto cr = full ? CandidateRange::FULL_BOARD : CandidateRange::SQUARE3_LINE4;
++    auto list = mode == "gen" ? std::vector<Entry>() : load(file); auto t0 = clk::now();
++    if (mode == "scan") {   // every prefix of every game
++        Probe::on = true; uint64_t pos = 0;
++        for (auto &e : list) { Board b(e.size, cr); b.newGame(e.rule);
++            for (Pos p : e.moves) { b.move<Board::MoveType::NO_EVAL>(e.rule, p); pos++;
++                if (b.p4Count(BLACK, A_FIVE) + b.p4Count(WHITE, A_FIVE) == 0 || true) switch (e.rule) {
++                case FREESTYLE: Probe::qwc<FREESTYLE>(b, 0, -VALUE_INFINITE, false); break;
++                case STANDARD: Probe::qwc<STANDARD>(b, 0, -VALUE_INFINITE, false); break;
++                default: Probe::qwc<RENJU>(b, 0, -VALUE_INFINITE, false); } } }
++        Probe::on = false; printf("scanned %zu games, %llu positions\n", list.size(), (unsigned long long)pos);
++    } else if (mode == "check") {
++        const char *P4N[] = {"none","FORBID","L","K","J","I","H_F3","G","F_33","E_B4","D_B4+","C_43","B_F4","A_5"};
++        for (auto &e : list) { Board b(e.size, cr); b.newGame(e.rule); for (Pos p : e.moves) b.move<Board::MoveType::NO_EVAL>(e.rule, p);
++            Color me = b.sideToMove(); Value o, n;
++            switch (e.rule) { case FREESTYLE: o = quickWinCheck<FREESTYLE>(b, 0, -VALUE_INFINITE); n = quickWinCheckUp<FREESTYLE>(b, 0, -VALUE_INFINITE); break;
++              case STANDARD: o = quickWinCheck<STANDARD>(b, 0, -VALUE_INFINITE); n = quickWinCheckUp<STANDARD>(b, 0, -VALUE_INFINITE); break;
++              default: o = quickWinCheck<RENJU>(b, 0, -VALUE_INFINITE); n = quickWinCheckUp<RENJU>(b, 0, -VALUE_INFINITE); }
++            printf("\n%s, %zu stones, %s to move\n", RN[e.rule], e.moves.size(), me == BLACK ? "black" : "white");
++            for (int y = 0; y < e.size; y++) { for (int x = 0; x < e.size; x++) { Color c = b.get(Pos(x, y)); printf("%c ", c == BLACK ? 'X' : c == WHITE ? 'O' : '.'); } printf("\n"); }
++            for (Color c : {me, ~me}) { printf("  %s cells:", c == me ? "side to move" : "opponent    "); FOR_EVERY_EMPTY_POS(&b, q) if (b.pattern4(q, c) >= H_FLEX3 || b.pattern4(q, c) == FORBID) printf(" %d,%d=%s", q.x(), q.y(), P4N[b.pattern4(q, c)]); printf("\n"); }
++            Solver sv(e.rule, e.size, e.moves); int best = 0; bool w = sv.mate5(me, &best);
++            printf("  local check: %d, upstream check: %d (mate in five plies = %d), solver: %s\n", int(o), int(n), int(mate_in(5)), w ? "win within five plies" : "NO win within five plies");
++            if (nodes) { Probe::useNew = false; Out a = think(e, nodes, 0, cr); Probe::useNew = true; Out d = think(e, nodes, 0, cr); Probe::useNew = false;
++                printf("  search %llu nodes: old value %d move %d,%d; new value %d move %d,%d\n", (unsigned long long)nodes, int(a.v), a.m.x(), a.m.y(), int(d.v), d.m.x(), d.m.y()); } }
++        Search::Engine.setNumThreads(0); return 0;
++    } else if (mode == "b4") {
++        for (auto &e : list) { Board b(e.size, cr); b.newGame(e.rule); for (Pos p : e.moves) b.move<Board::MoveType::NO_EVAL>(e.rule, p);
++            for (int y = 0; y < e.size; y++) { for (int x = 0; x < e.size; x++) { Color c = b.get(Pos(x, y)); printf("%c ", c == BLACK ? 'X' : c == WHITE ? 'O' : '.'); } printf("\n"); }
++            printf("%s to move; opponent four-three cells %d\n", b.sideToMove() == BLACK ? "black" : "white", int(b.p4Count(~b.sideToMove(), C_BLOCK4_FLEX3)));
++            for (bool nw : {false, true}) { Probe::useNew = nw; ScoredMove l[256]; auto *end = generate<DEFEND_B4F3 | RULE_FREESTYLE>(b, l); printf("  %s defence list:", nw ? "new" : "old"); for (auto *m = l; m != end; m++) printf(" %d,%d", m->pos.x(), m->pos.y()); printf("\n"); }
++            Probe::useNew = false; Out a = think(e, nodes, 0, cr); Probe::useNew = true; Out d = think(e, nodes, 0, cr); Probe::useNew = false;
++            printf("  search: old value %d move %d,%d; new value %d move %d,%d\n", int(a.v), a.m.x(), a.m.y(), int(d.v), d.m.x(), d.m.y()); }
++        Search::Engine.setNumThreads(0); return 0;
++    } else if (mode == "gen") {   // random legal move sequences without a five
++        int rule = atoi(file); double secs = argc > 5 ? atof(argv[5]) : 30; std::mt19937_64 rng(nodes ? nodes : 1); uint64_t games = 0, pos = 0;
++        Probe::on = true; Probe::cap = 3000;
++        while (std::chrono::duration<double>(clk::now() - t0).count() < secs) {
++            Board b(15, cr); b.newGame(Rule(rule)); games++;
++            int lo = 1 + rng() % 5, span = 15 - 2 * lo + int(rng() % 3); if (span < 7) span = 7; int bias = rng() % 100;
++            for (int k = 0; k < 110; k++) {
++                Color me = b.sideToMove(); Pos pick = Pos::NONE; int bestv = -1;
++                int tries = int(rng() % 100) < bias ? 24 : 1;
++                for (int t = 0, g = 0; t < tries && g < 300; g++) { int x = lo + rng() % span, y = lo + rng() % span; if (x > 14 || y > 14) continue; Pos q(x, y);
++                    if (!b.isEmpty(q) || b.pattern4(q, me) == A_FIVE) continue;
++                    if (rule == RENJU && me == BLACK && b.pattern4(q, BLACK) == FORBID && b.checkForbiddenPoint(q)) continue;
++                    t++; int v = int(b.pattern4(q, me)) * 4 + int(b.pattern4(q, ~me)) + int(rng() % 9); if (v > bestv) { bestv = v; pick = q; } }
++                if (!pick) break;
++                b.move<Board::MoveType::NO_EVAL>(Rule(rule), pick); pos++;
++                switch (rule) { case 0: Probe::qwc<FREESTYLE>(b, 0, -VALUE_INFINITE, false); break; case 1: Probe::qwc<STANDARD>(b, 0, -VALUE_INFINITE, false); break; default: Probe::qwc<RENJU>(b, 0, -VALUE_INFINITE, false); }
++            }
++        }
++        Probe::on = false; auto &c = Probe::C[rule];
++        printf("%s: %llu games, %llu positions, five-ply claims %llu, disagreements %llu\n", RN[rule], (unsigned long long)games, (unsigned long long)pos, (unsigned long long)c.claim5, (unsigned long long)c.diff);
++    } else if (mode == "search") {
++        for (int r = 0; r < 3; r++) { Probe::on = true; uint64_t nn = 0; size_t k = 0; auto t = clk::now(); Probe::cap = Probe::recs.size() + 3000;
++            PolicyProbe::calls = 0; for (auto &h : PolicyProbe::hits) h = 0;
++            for (auto &e : list) if (e.rule == r) { for (auto &v : PolicyProbe::t) std::fill(v.begin(), v.end(), 0); nn += think(e, nodes, 0, cr).nodes; k++; }
++            printf("  policy evaluations %llu, hits with 1k %.2f%%, 16k %.2f%%, 256k %.2f%%\n", (unsigned long long)PolicyProbe::calls, 100.0 * PolicyProbe::hits[0] / std::max<uint64_t>(PolicyProbe::calls, 1), 100.0 * PolicyProbe::hits[1] / std::max<uint64_t>(PolicyProbe::calls, 1), 100.0 * PolicyProbe::hits[2] / std::max<uint64_t>(PolicyProbe::calls, 1));
++            Probe::on = false; auto &c = Probe::C[r];
++            printf("%-9s %3zu positions %9llu nodes %5.1fs\n", RN[r], k, (unsigned long long)nn, std::chrono::duration<double>(clk::now() - t).count());
++            #define U(x) (unsigned long long)c.x
++            printf("  win check: calls %llu, five-ply claims %llu, disagreements %llu\n", U(calls), U(claim5), U(diff));
++            printf("  four-three completion: calls %llu, differ %llu, not a five %llu\n", U(b4calls), U(b4both), U(b4wrong));
++            printf("  null moves %llu, frame still says >=F3 %llu, >=B4 %llu\n", U(nulls), U(nullStaleH), U(nullStaleE));
++            printf("  futility reads %llu, with a pass frame %llu, decision changed %llu\n", U(futReads), U(futPassReads), U(futChanged));
++            printf("  attack LMR reads %llu, pass %llu, changed %llu\n", U(lmrReads), U(lmrPassReads), U(lmrChanged));
++            printf("  four extension reads %llu, pass %llu, changed %llu\n", U(extReads), U(extPassReads), U(extChanged));
++            printf("  qvcf reads %llu, pass %llu, changed %llu\n", U(qvcfReads), U(qvcfPassReads), U(qvcfChanged)); fflush(stdout); }
++    } else if (mode == "ab") {  // old against new code at fixed depth or nodes
++        int depth = argc > 5 ? atoi(argv[5]) : 0;
++        for (int r = 0; r < 3; r++) { int n = 0, mv = 0, val = 0, flip = 0; double sum = 0; uint64_t na = 0, nb = 0;
++            for (auto &e : list) if (e.rule == r) { Probe::useNew = false; Out a = think(e, nodes, depth, cr); Probe::useNew = true; Out b = think(e, nodes, depth, cr);
++                n++; mv += a.m != b.m; val += a.v != b.v; bool wa = std::abs(a.v) >= VALUE_MATE_IN_MAX_PLY, wb = std::abs(b.v) >= VALUE_MATE_IN_MAX_PLY; flip += wa != wb || (wa && (a.v > 0) != (b.v > 0)); na += a.nodes; nb += b.nodes; }
++            Probe::useNew = false; printf("%-9s %d positions: best move differs %d, value differs %d, proven result differs %d, nodes %llu -> %llu\n", RN[r], n, mv, val, flip, (unsigned long long)na, (unsigned long long)nb); fflush(stdout); }
++        return 0;
++    }
++    // settle the records
++    std::map<std::pair<int, int>, std::array<int, 3>> tally; std::map<std::pair<int, int>, int> shown;
++    double limit = argc > 5 ? atof(argv[5]) : 30; auto tv = clk::now(); std::mt19937 rng(1); std::shuffle(Probe::recs.begin(), Probe::recs.end(), rng);
++    for (auto &r : Probe::recs) {
++        if (r.kind == 3) { tally[{r.rule, 3}][2]++; if (shown[{r.rule, 3}]++ < 3) printf("COMPLETION %s cell %d,%d returned %d,%d stm %s : %s\n", RN[r.rule], r.a.x(), r.a.y(), r.b.x(), r.b.y(), r.stm == BLACK ? "b" : "w", show(r).c_str()); continue; }
++        if (std::chrono::duration<double>(clk::now() - tv).count() > limit) { tally[{r.rule, r.kind}][2]++; continue; }
++        Solver s(r.rule, 15, r.hist); int best = 0; bool win = s.mate5(r.stm, &best); tally[{r.rule, r.kind}][win ? 0 : 1]++;
++        if (r.kind != 2 && shown[{r.rule, r.kind * 10 + win}]++ < 3)
++            printf("%s %s solver=%s stm=%s%s : %s\n", RN[r.rule], r.kind ? "NEW-CLAIMS-MORE" : "OLD-CLAIMS-MORE", win ? "win5" : "NO-WIN5", r.stm == BLACK ? "b" : "w",
++                   win ? (" via " + std::to_string(Solver::pos(best).x()) + "," + std::to_string(Solver::pos(best).y())).c_str() : "", show(r).c_str());
++    }
++    const char *K[4] = {"old claims a win, new does not", "new claims, old does not", "control: both claim", "wrong completion square"};
++    for (auto &[k, t] : tally) printf("%-9s %-32s solver confirms %d, refutes %d, unchecked %d\n", RN[k.first], K[k.second], t[0], t[1], t[2]);
++    printf("total %.1fs\n", std::chrono::duration<double>(clk::now() - t0).count());
++    // false claims: what does the corrected engine say about the same position?
++    if (mode == "search") { std::ofstream o("false_claims.txt"); for (auto &r : Probe::recs) if (r.kind == 0) { bool pass = false; for (Pos p : r.hist) pass |= p == Pos::PASS; o << int(r.rule) << " 15 " << (pass ? "PASS " : "") << show(r) << "\n"; } }
++    Search::Engine.setNumThreads(0);
++}

@@ -20,6 +20,7 @@
 
 #include "../../core/pos.h"
 #include "../../core/types.h"
+#include "../movepick.h"
 #include "../searcher.h"
 #include "../searchoutput.h"
 #include "../searchthread.h"
@@ -27,8 +28,46 @@
 #include "history.h"
 
 #include <atomic>
+#include <typeinfo>
+#ifdef RAPFI_TESTS
+    #include <functional>
+#endif
 
 namespace Search::AB {
+
+struct ClockContext
+{
+    size_t workers;
+    bool   nativeNNUE;
+    bool   database;
+    bool   inPonder;
+    int    boardSize = 0;  ///< Checked only when workers > 1.
+};
+
+#ifdef RAPFI_TESTS
+Value searchCompactNode(Board &board);
+#endif
+
+bool compactSearch(const SearchOptions  &opts,
+                   const Board          &board,
+                   const std::type_info &type,
+                   bool                  ponder,
+                   bool                  database);
+bool useCompactCandidates(const Board &board, bool pv, Depth depth, Pos skipMove);
+
+bool useGameClock(const SearchOptions &opts, ClockContext context);
+
+bool isUniqueBlock(const Board &board, const RootMoves &moves);
+
+/// Measure stability and stop distances in completed plies, even after a half-ply change.
+inline int elapsedPlies(Depth depth, Depth start) { return int(depth - start); }
+
+bool cacheEnabled(const SearchOptions  &options,
+                  const std::type_info &type,
+                  size_t                ttKB,
+                  bool                  ponder,
+                  bool                  database,
+                  bool                  training);
 
 struct ABSearchData : SearchData
 {
@@ -37,10 +76,23 @@ struct ABSearchData : SearchData
     int              rootDepth;        /// Current searched depth
     Value            rootDelta;        /// Current window size of the root node
     Value            rootAlpha;        /// Current alpha value of the root node
+    bool             compactSearch = false;  /// Eligibility shared by this worker's nodes.
+    bool             gameClock;        /// Ordinary game with a fresh, finite report.
+    bool             onePassBlock;     /// Complete just the first scored iteration.
+    bool             halfPly;          /// Keep the cadence even on an allocation fallback.
+    bool             poolNodeShare;    /// The planned stop rule counts nodes across the pool.
     bool             singularRoot;     /// Is there only a single response at root?
     std::atomic<int> completedDepth;   /// Previously completed depth
     std::atomic<int> bestMoveChanges;  /// How many time best move has changed in this search
 
+#ifdef RAPFI_TESTS
+    // Called on the owning worker. State shared between workers needs its own lock.
+    std::function<void(uint32_t worker)>              observeSearch;
+    std::function<void(uint32_t worker, Depth depth)> observeAspiration;
+    bool failPvNodeCounters = false;  // Make this worker's row allocation throw.
+#endif
+
+    MainPolicyCache    policyCache;         // PERF-13 (2026-12-28), Rapfi 25c99b8.
     MainHistory        mainHistory;         /// Heuristic history table
     CounterMoveHistory counterMoveHistory;  /// Counter move history table
 
@@ -97,8 +149,20 @@ public:
     bool checkTimeupCondition(const TimeControl &timectl) override;
 
 private:
+#ifdef RAPFI_TESTS
+    friend struct SearcherProbe;  // tests/game_clock_tests.cpp
+#endif
+
+    struct NodeShare
+    {
+        uint64_t leader;
+        uint64_t total;
+    };
+
     void     preparePvNodeCounters(SearchThread &th);
     uint64_t pvNodesSearched(const SearchThread &th, const RootMove &move) const;
+    /// Nodes of the main thread's leader and of the whole search, both from the same workers.
+    NodeShare leaderShare(const SearchThread &th) const;
 
     /// Choose the next search depth by checking completed depth of all other
     /// threads and selecting the next depth with least working threads to

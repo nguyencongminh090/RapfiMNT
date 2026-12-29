@@ -1,0 +1,137 @@
+--- a/tests/policy_cache_tests.cpp
++++ b/tests/policy_cache_tests.cpp
+@@ -25,4 +25,5 @@
+ #include "../search/searchengine.h"
+ #include "testutil.h"
++#include "../work.h"
+ 
+ #include <algorithm>
+@@ -74,4 +75,15 @@
+ }
+ 
++void lookup_hitAndMiss_countsCandidates()
++{
++    Table t(7);
++    t.save(7);
++    Perf18::local = {};
++    t.find();
++    t.bits.clear(Pos(6, 0));
++    t.find();
++    assert(Perf18::local.candidates == 13 && Perf18::local.cached == 7);
++}
++
+ void lookup_samePositionAndList_returnsStoredScores()
+ {
+@@ -407,4 +419,5 @@
+ void runPolicyCacheTests()
+ {
++    RUN_TEST(lookup_hitAndMiss_countsCandidates);
+     RUN_TEST(horizontalRows_lastRow_preservesColors);
+     RUN_TEST(lookup_samePositionAndList_returnsStoredScores);
+--- a/tests/mix9svq_value_tests.cpp
++++ b/tests/mix9svq_value_tests.cpp
+@@ -25,4 +25,5 @@
+ #include "../eval/mixcommon.h"
+ #include "testutil.h"
++#include "../work.h"
+ 
+ #include <algorithm>
+@@ -484,4 +485,32 @@
+ }
+ 
++void starBlock_oneNonzeroBytePerPacket_countsZeros()
++{
++    const auto f = randomFixture(18);
++    Vec        input {};
++    for (int i = 0; i < 16; ++i)
++        if (i != 3 && i != 15)
++            input[4 * i + i % 4] = 127;
++
++    Perf18::local = {};
++    const auto out = run(*f, input);
++
++    assert(Perf18::local.groups == 1 && Perf18::local.groupZeros == 2);
++    assert(out == reference(f->raw, input));
++}
++
++void evaluateValue_repeatedInput_countsOnlyMissesAndQuads()
++{
++    const auto             f = randomFixture(19);
++    std::vector<ValueStep> steps(2);
++
++    Perf18::local = {};
++    ValueStep::run(steps, f->raw, f->raw);
++
++    assert(Perf18::local.values == 2 && Perf18::local.groups == 9 && Perf18::local.quads == 8);
++    assert(Perf18::local.groupZeros == 9 * 16);
++    checkGroups(steps[1], f->raw);
++}
++
+ void evaluateValue_changedHead_refreshesAllGroups()
+ {
+@@ -516,4 +545,6 @@
+     RUN_TEST(updateGroupInput_negativeAndSaturatedSums_matchesCrelu);
+     RUN_TEST(updateGroupInput_differentBucket_misses);
++    RUN_TEST(starBlock_oneNonzeroBytePerPacket_countsZeros);
++    RUN_TEST(evaluateValue_repeatedInput_countsOnlyMissesAndQuads);
+     RUN_TEST(evaluateValue_changedHead_refreshesAllGroups);
+     RUN_TEST(evaluateValue_mixedGroupHits_matchesUncachedHead);
+--- a/command/benchmark.cpp
++++ b/command/benchmark.cpp
+@@ -178,6 +178,6 @@
+     int index = 0;
+ #ifdef PERF11_WORK
+-    Perf11::Counts *counts;
+-    Search::Engine.main()->runTask([&](auto &) { counts = &Perf11::local; });
++    Perf18::Counts *counts;
++    Search::Engine.main()->runTask([&](auto &) { counts = &Perf18::local; });
+ #else
+     int tid;
+@@ -228,7 +228,8 @@
+                   << ' ' << root.pv[0].x() << ' ' << root.pv[0].y();
+ #ifdef PERF11_WORK
+-        std::cout << " work " << counts->moves << ' ' << counts->values << ' ' << counts->hits;
+-        for (int i = 0; i < 65; ++i)
+-            std::cout << (i ? ',' : ' ') << counts->lengths[i];
++        std::cout << " counts " << counts->physical << ' ' << counts->values << ' '
++                  << counts->groups << ' ' << counts->quads << ' ' << counts->groupZeros << ' '
++                  << counts->quadZeros << ' ' << counts->policies << ' ' << counts->cells << ' '
++                  << counts->candidates << ' ' << counts->cached;
+ #else
+         std::cout << " core " << tid << ' ' << begin << ' ' << end << ' ' << pmu.cycles
+--- a/tests/mix9svq_acc_tests.cpp
++++ b/tests/mix9svq_acc_tests.cpp
+@@ -30,4 +30,5 @@
+ #include "../game/board.h"
+ #include "testutil.h"
++#include "../work.h"
+ 
+ #include <algorithm>
+@@ -1026,4 +1027,21 @@
+ }
+ 
++void evaluatePolicy_twoPendingMoves_countsOnlyRequestedCells()
++{
++    auto ev = makeEvaluator(wrapNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(0, 0));
++    line.play(Pos(7, 7));
++    PolicyBuffer p(15);
++    for (Pos pos : {Pos(1, 1), Pos(14, 0), Pos(14, 14)})
++        p.setComputeFlag(pos);
++    Perf18::local = {};
++
++    ev->evaluatePolicy(line.board, p);
++
++    assert(Perf18::local.physical == 2);
++    assert(Perf18::local.policies == 1 && Perf18::local.cells == 3);
++}
++
+ void evaluatePolicy_afterPairedUpdates_matchesFreshReplay()
+ {
+@@ -1048,4 +1066,5 @@
+     RUN_TEST(move_multiPlyFlush_preservesIntermediateVersions);
+     RUN_TEST(evaluateValue_siblingAfterUndo_matchesUncachedHead);
++    RUN_TEST(evaluatePolicy_twoPendingMoves_countsOnlyRequestedCells);
+     RUN_TEST(evaluatePolicy_afterPairedUpdates_matchesFreshReplay);
+     RUN_TEST(test_listTouchedOuterCells_centerStone_touches145Cells);

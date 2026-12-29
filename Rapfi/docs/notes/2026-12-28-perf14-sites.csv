@@ -1,0 +1,410 @@
+site_in_large,function,instruction,misses.lrg_on_.x4,misses.lrg_off.x4,misses.fin_on_.x4,misses.fin_off.x4,laysites.lrg_on_.x2,laysites.fin_on_.x2,laysites.p01_on_.x2,laysites.p02_on_.x2,laysites.p03_on_.x2,laysites.p04_on_.x2
+0x16a374,Evaluation::mix9svq::Accumulator::move<Evaluation::mix9svq::VQMapping>+0x9e4,jne 16a300,9576419,9655878,11736436,11882993,9533536,11564654,11573230,11923353,9386222,11747282
+0x169ce6,Evaluation::mix9svq::Accumulator::move<Evaluation::mix9svq::VQMapping>+0x356,jl 169c00,2792408,2782570,2787615,2823939,2844371,2748012,2765669,2741453,2799975,2848407
+0x16a279,Evaluation::mix9svq::Accumulator::move<Evaluation::mix9svq::VQMapping>+0x8e9,jl 16a070,1736741,1768525,1781137,1814434,1691084,1799047,1751624,1841930,1743048,1795516
+0x16ae9e,"Board::move<(Rule)0, (Board::MoveType)0>+0x87e",jne 16ada0,1551590,1547554,1547049,1541752,1568490,1523590,1716814,1714796,1705714,1712273
+0x16f7fa,"Board::undo<(Rule)0, (Board::MoveType)0>+0x22a",jne 16f7b0,1384096,1431266,1371736,1364925,1397465,1354582,1344492,1353069,1349538,1327844
+0x16a2e3,Evaluation::mix9svq::Accumulator::move<Evaluation::mix9svq::VQMapping>+0x953,jae 16a376,1090224,1074080,1020856,1035738,1045828,1010514,1169431,1009504,1046838,1067018
+0x1693aa,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::afterUndo+0x6a",ja 1693d0,852857,875560,886154,861938,841002,880352,846046,835452,823848,883380
+0x16bfb1,"Board::move<(Rule)1, (Board::MoveType)0>+0xb01",jne 16bea0,794083,805434,809218,826371,825362,846551,817794,852605,819812,866731
+0x16e08f,"Board::move<(Rule)2, (Board::MoveType)0>+0xaef",jne 16df80,817290,793831,771633,793831,775921,775416,808714,857146,856641,827380
+0x16ae62,"Board::move<(Rule)0, (Board::MoveType)0>+0x842",jae 16aeba,555959,527707,545112,546121,580680,574626,759777,828389,753218,778444
+0x16fada,"Board::undo<(Rule)1, (Board::MoveType)0>+0x22a",jne 16fa90,724210,722696,751705,756246,747669,740102,715381,751705,726480,750192
+0x16939b,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::afterUndo+0x5b",je 1693d0,687129,734552,691417,706048,686120,710336,675021,681075,724966,686624
+0x1709e7,generateNeighbors<(GenType)16>+0x1c7,je 1709bd,694949,690913,669976,673003,683598,634661,675526,709832,699237,677039
+0x16fdca,"Board::undo<(Rule)2, (Board::MoveType)0>+0x22a",jne 16fd80,682336,671742,644751,659382,704282,670985,650805,676030,682084,655346
+0x1757dc,Search::HashTable::store+0x3c,je 1757eb,632895,616247,632138,608175,594806,638192,615490,627094,640715,643742
+0x1693e9,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::afterUndo+0xa9",je 169420,580680,625328,582950,602625,601364,612463,599850,591274,578662,578157
+0x178595,Search::MovePicker::operator()+0x75,jmp *%rcx,514086,517869,602625,614229,505004,619022,511058,599346,564536,563022
+0x16ae56,"Board::move<(Rule)0, (Board::MoveType)0>+0x836",jae 16aea9,492140,514842,498950,512572,516608,511563,498446,541328,523166,520140
+0x16f63a,"Board::undo<(Rule)0, (Board::MoveType)0>+0x6a",jbe 16f6a7,516608,527959,521148,512320,537797,520140,538302,524176,519130,490878
+0x169172,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::beforeMove+0x62",ja 169198,497185,500716,509545,505509,517112,448500,536284,499455,486842,499455
+0x16a3fb,Evaluation::mix9svq::Accumulator::move<Evaluation::mix9svq::VQMapping>+0xa6b,jne 16a2c0,382159,396285,526446,510302,385942,511058,453041,498446,395024,506518
+0x1693f8,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::afterUndo+0xb8",ja 169420,509797,477257,479023,500464,492896,505004,490374,516608,472212,502986
+0x16b0af,"Board::move<(Rule)0, (Board::MoveType)0>+0xa8f",je 16b0e1,500716,464644,458086,466915,469690,452032,492896,463131,489365,482302
+0x17a6cf,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x96f",ja 17a6ea,414699,419996,441690,427816,456572,440933,464644,427312,415204,444464
+0x169163,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::beforeMove+0x53",je 169198,378375,423276,397294,443203,397042,370808,389474,375348,381906,386447
+0x17ab47,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xde7",jle 17aca2,396285,392249,439167,403348,429834,398050,389978,401582,405114,409654
+0x17a0ba,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x35a",je 17a0d0,407132,423780,398807,405366,419240,409654,403600,438915,415708,407636
+0x17aadb,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xd7b",jne 17ab70,381150,372826,373582,395024,370303,375852,369294,383420,363240,361222
+0x175ff0,Search::insertionBranchByScore+0x140,jg 175ff7,383924,366267,366519,367780,373834,359204,361726,367780,379888,373330
+0x16e054,"Board::move<(Rule)2, (Board::MoveType)0>+0xab4",jae 16e0ab,305727,295385,303457,305475,277980,295637,317835,323889,370808,354159
+0x16e049,"Board::move<(Rule)2, (Board::MoveType)0>+0xaa9",jae 16e09a,327168,332213,326916,325907,338520,335492,349618,337006,335997,315312
+0x16c1d8,"Board::move<(Rule)1, (Board::MoveType)0>+0xd28",je 16c20f,295132,294880,294628,279998,283024,308250,299168,291096,285547,290088
+0x17040d,generate<(GenType)16>+0xdd,jne 170432,278232,274700,292862,266628,290088,273944,284538,291601,288070,306232
+0x1757e5,Search::HashTable::store+0x45,je 1759e4,291853,288826,296142,288574,298664,281006,279998,274448,277980,278988
+0x16f60d,"Board::undo<(Rule)0, (Board::MoveType)0>+0x3d",jbe 16f6a7,283277,260574,294880,268394,257295,264862,267890,276970,268394,263349
+0x16f6a5,"Board::undo<(Rule)0, (Board::MoveType)0>+0xd5",ja 16f68b,293114,289078,257043,266376,281006,282520,260322,273944,281511,286052
+0x16f65c,"Board::undo<(Rule)0, (Board::MoveType)0>+0x8c",jbe 16f6a7,289835,279998,285799,277223,276970,286556,283024,286556,289078,271926
+0x16f916,"Board::undo<(Rule)1, (Board::MoveType)0>+0x66",jbe 16f983,271926,267385,257800,278232,278484,268394,289583,253259,250232,246196
+0x16fc06,"Board::undo<(Rule)2, (Board::MoveType)0>+0x66",jbe 16fc73,272430,265619,264610,275205,260826,259818,276970,288574,268394,262844
+0x17ab54,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xdf4",jle 17aca0,271926,268898,275962,262592,247205,275457,282520,282016,282520,275457
+0x1691b1,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::beforeMove+0xa1",je 1691e8,241908,278736,265872,277223,232070,246196,222484,254772,204827,198773
+0x1c26c7,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x57,je 1c275c,246448,260322,261583,278484,257800,246196,269403,257800,235097,260826
+0x17e324,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1944",ja 17e33f,253007,242917,263097,233836,249728,253259,239638,273439,227530,275962
+0x16b122,"Board::move<(Rule)0, (Board::MoveType)0>+0xb02",je 16b154,261079,262088,252250,244935,269403,248718,254772,252250,257295,257800
+0x16bf67,"Board::move<(Rule)1, (Board::MoveType)0>+0xab7",jae 16bfbc,246448,247457,238124,221980,263349,235602,246196,220466,242160,258808
+0x168129,Evaluation::mix9svq::Accumulator::evaluatePolicy+0x119,je 168264,205079,234592,209872,231313,219962,193224,215422,198268,261331,218448
+0x1785f7,Search::MovePicker::operator()+0xd7,jg 1785b0,238124,241151,218196,232574,217440,223998,206340,259818,225007,241656
+0x170423,generate<(GenType)16>+0xf3,ja 1703f1,244430,211638,234088,225007,234088,230556,219458,215926,257295,246196
+0x17a24b,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x4eb",jne 17af7c,245944,242664,228034,232574,256790,238124,207854,209368,229548,231566
+0x182060,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x280",je 182076,239890,230304,236106,221223,233079,237620,228538,238124,253259,234088
+0x16e344,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0x44",je 16e378,252502,252754,234592,236358,234592,242664,240142,237620,218953,234592
+0x17cd20,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x340",je 17cd36,240394,249475,252250,225764,239133,230556,229548,223494,232574,225007
+0x168bb9,Evaluation::mix9svq::starBlock+0xb9,jb 168b60,114017,103927,212142,218701,104936,223494,60540,71134,69116,250736
+0x16b438,"Board::move<(Rule)0, (Board::MoveType)0>+0xe18",jne 16b446,248971,241908,250736,250484,248214,247710,244682,233584,248214,232070
+0x1786da,Search::MovePicker::operator()+0x1ba,jae 178c5e,213908,232322,238628,239638,250232,239638,249223,242664,239133,249728
+0x170a0b,generateNeighbors<(GenType)16>+0x1eb,jae 1709b0,217944,217187,233331,224502,234088,249223,241656,215926,220971,245692
+0x1757fb,Search::HashTable::store+0x5b,je 17580c,240899,238881,230556,240394,246700,218448,239133,221476,231061,227025
+0x17e778,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1d98",jle 17e8b3,231818,223998,245944,233584,246700,233079,238124,237620,245187,227025
+0x16bf73,"Board::move<(Rule)1, (Board::MoveType)0>+0xac3",jae 16bfcd,227782,221980,234340,223241,233584,243169,243674,241656,236610,239638
+0x179a65,Search::AB::HistoryTracker::updateBestmoveStats+0x55,jne 179bc1,229295,233584,231061,207097,226520,222484,217944,239638,241656,226016
+0x16f7ff,"Board::undo<(Rule)0, (Board::MoveType)0>+0x22f",je 16f820,209620,190953,224755,233836,194737,227530,221980,227530,239133,207350
+0x16b44c,"Board::move<(Rule)0, (Board::MoveType)0>+0xe2c",jne 16b45a,233836,221476,215169,204575,224502,224502,231061,208358,202809,203314
+0x1827d2,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x9f2",jle 182917,226773,228286,231818,219962,224502,231061,231566,218448,228538,220466
+0x17ad0e,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xfae",ja 17ad83,222484,229295,210124,226016,220466,231566,204322,228538,210376,210881
+0x1693c4,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::afterUndo+0x84",jne 1693d0,207350,227025,215674,218701,216935,203818,214917,207350,218953,227025
+0x179af0,Search::AB::HistoryTracker::updateBestmoveStats+0xe0,jae 179bc8,220971,200791,203566,197512,187674,204827,225512,200791,183638,223494
+0x1709b7,generateNeighbors<(GenType)16>+0x197,jne 170a52,204322,203566,202557,220214,206845,203314,216935,225007,205332,222989
+0x16b38d,"Board::move<(Rule)0, (Board::MoveType)0>+0xd6d",je 16b3bf,205079,208611,197512,216683,209368,204322,211386,212899,204827,224502
+0x17e70f,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1d2f",jne 17e7a0,203818,208863,192971,193728,222989,189188,222989,200791,207350,173044
+0x1709c8,generateNeighbors<(GenType)16>+0x1a8,je 170a2c,218448,191458,222737,214412,215422,219962,208863,212394,217440,186665
+0x16766c,Evaluation::mix9svq::Accumulator::evaluateValue+0x21c,je 167695,208611,220971,205836,215169,203818,221476,211890,209872,194737,220971
+0x16b3f2,"Board::move<(Rule)0, (Board::MoveType)0>+0xdd2",je 16b424,208611,194232,198521,209115,220971,205836,200286,207854,198268,197764
+0x1691c0,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::beforeMove+0xb0",ja 1691e8,202557,214412,203818,219458,187674,177080,160431,169512,153368,170016
+0x18247c,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x69c",ja 18249e,208358,200791,205079,201043,211386,190196,200286,216935,201296,203314
+0x17a2f4,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x594",jbe 17a320,191710,184647,189188,181368,188683,193728,214917,187674,194737,192719
+0x17a651,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x8f1",jge 17b0c6,185656,196250,198521,193980,208358,205332,195242,214412,196755,184647
+0x17a0ca,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x36a",je 17b1d1,198016,211386,193476,198016,211890,178088,193728,193728,199278,180106
+0x168aa4,Evaluation::mix9svq::Accumulator::evaluatePolicy+0xa94,je 168700,160179,207602,166233,197260,159422,161944,164972,158918,164467,154377
+0x182764,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x984",jne 182800,195494,190196,183890,200034,190196,188683,204827,205332,206845,186665
+0x16b257,"Board::move<(Rule)0, (Board::MoveType)0>+0xc37",je 16b289,192467,202052,198016,194989,194232,196755,179602,192214,184647,198773
+0x16f938,"Board::undo<(Rule)1, (Board::MoveType)0>+0x88",jbe 16f983,182881,182629,173044,179098,182629,191206,173044,182629,164467,183134
+0x168a82,Evaluation::mix9svq::Accumulator::evaluatePolicy+0xa72,jle 168700,151854,181620,167998,185656,161944,160431,161944,147818,132684,167494
+0x168ac6,Evaluation::mix9svq::Accumulator::evaluatePolicy+0xab6,je 168700,144792,184395,142774,178845,146810,168503,159422,161440,143278,151350
+0x16f67e,"Board::undo<(Rule)0, (Board::MoveType)0>+0xae",jbe 16f6a7,162197,176575,174305,182377,181116,164467,172034,169512,169512,173044
+0x1827df,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x9ff",jle 182914,157908,145548,156647,161692,161944,182124,151350,145296,164467,164467
+0x16fc28,"Board::undo<(Rule)2, (Board::MoveType)0>+0x88",jbe 16fc73,151854,166990,156647,164972,164972,175566,151854,152359,154377,142269
+0x175620,Search::HashTable::probe+0x30,je 175635,156395,163962,157656,162197,173548,167494,172539,151350,167998,158413
+0x16b189,"Board::move<(Rule)0, (Board::MoveType)0>+0xb69",je 16b1bb,150089,151098,148323,156647,140251,159422,148323,145800,139242,173044
+0x16e3b3,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0xb3",je 16e3e7,137981,157404,150089,150593,146305,152864,130161,170016,159926,151854
+0x17a947,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xbe7",jbe 17aa30,152611,154125,150846,144035,150846,150341,134197,131170,168503,150341
+0x17903e,Search::MovePicker::scoreAllMoves<(Search::MovePicker::ScoreType)3>+0x25e,je 179075,143782,151602,147314,160431,165476,159422,150846,136720,155890,139242
+0x16870b,Evaluation::mix9svq::Accumulator::evaluatePolicy+0x6fb,jae 168ae2,128648,165224,117801,156647,157404,132179,123602,120071,135710,139242
+0x17a0e2,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x382",je 17a0f8,153872,159422,152864,148071,154882,161944,145800,161944,152359,156900
+0x1b190,_init+0x1190,,127134,113260,133188,130161,114522,122089,123098,128648,97873,158413
+0x16c58b,"Board::move<(Rule)1, (Board::MoveType)0>+0x10db",je 16c5c0,140251,141764,153620,136972,133692,158413,149332,143782,137224,135710
+0x16c251,"Board::move<(Rule)1, (Board::MoveType)0>+0xda1",je 16c28a,150341,153872,140251,138738,149332,150341,144792,151350,138738,148828
+0x1c2a1d,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x3ad,je 1c28a7,142774,116540,136972,108720,147314,144287,138738,151350,137224,139242
+0x169414,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::afterUndo+0xd4",jne 169420,134954,141764,150846,138738,130161,136720,123602,146305,116540,123602
+0x16fc71,"Board::undo<(Rule)2, (Board::MoveType)0>+0xd1",ja 16fc57,132936,134449,132431,129404,133188,135710,122594,150341,127638,131674
+0x17042e,generate<(GenType)16>+0xfe,jne 1703d0,134954,134954,138738,131422,117548,127134,141764,141260,149836,138233
+0x1675dc,Evaluation::mix9svq::Accumulator::evaluateValue+0x18c,je 167605,139242,141260,149584,146810,145296,135206,141260,130161,144287,130666
+0x16e2ae,"Board::move<(Rule)2, (Board::MoveType)0>+0xd0e",jne 16e2bc,143026,133945,130918,139999,146810,136215,142774,133188,141764,142269
+0x17e783,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1da3",jle 17e8b0,130666,128395,143530,123602,117548,135710,129152,141260,131170,118053
+0x179f81,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x221",jne 17b177,140756,128648,135963,136720,125116,136215,119566,142269,128648,142269
+0x17ceb4,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x4d4",jne 17d048,131674,132179,118810,113008,118558,126125,116035,116035,139242,111494
+0x16f8e9,"Board::undo<(Rule)1, (Board::MoveType)0>+0x39",jbe 16f983,131170,125873,123602,137981,121080,131674,124107,118053,132684,122089
+0x1c28a5,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x235,jne 1c2850,125873,109981,131674,107711,124107,124612,131170,127638,132684,137224
+0x1c2aa3,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x43,je 1c2cbc,136720,131927,123855,127386,132179,132179,119566,113512,117548,128648
+0x16c3b5,"Board::move<(Rule)1, (Board::MoveType)0>+0xf05",je 16c3ee,119566,110233,127891,125116,114522,107963,126125,117044,134702,122089
+0x16e4f3,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0x1f3",je 16e527,129656,122594,125368,119819,118053,130666,114017,120576,134197,120576
+0x170865,generateNeighbors<(GenType)16>+0x45,je 170a2c,115530,108468,122594,119062,107458,114017,118053,109981,133188,113008
+0x16c518,"Board::move<(Rule)1, (Board::MoveType)0>+0x1068",je 16c54f,120071,126125,124107,118558,123098,123098,118558,113008,120071,131170
+0x1d5d9b,generateNeighbors<(GenType)20>+0x1bb,je 1d5d6d,115783,130918,117548,115026,116035,106954,120071,121584,117548,122594
+0x16b458,"Board::move<(Rule)0, (Board::MoveType)0>+0xe38",jne 16b495,116035,116540,130413,115278,117044,109981,123098,116035,125620,123602
+0x167948,Evaluation::mix9svq::Accumulator::evaluateValue+0x4f8,je 167971,110738,109224,126630,129909,106954,126125,107963,111999,108972,116035
+0x16c5d9,"Board::move<(Rule)1, (Board::MoveType)0>+0x1129",jne 16c5e7,124359,116540,119062,126377,114522,103422,110990,129656,117044,118558
+0x1c2abb,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x5b,je 1c2b59,95098,125116,105440,129404,86774,87783,92324,95855,91819,92828
+0x16f981,"Board::undo<(Rule)1, (Board::MoveType)0>+0xd1",ja 16f967,119062,127134,121332,118305,120576,128143,120071,121080,116540,108972
+0x17e91d,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1f3d",ja 17e956,119314,110233,120323,116035,115530,119566,106450,126630,113008,116035
+0x1676fc,Evaluation::mix9svq::Accumulator::evaluateValue+0x2ac,je 167725,92324,113260,118305,123855,115026,111999,122089,112504,107963,124107
+0x1678b8,Evaluation::mix9svq::Accumulator::evaluateValue+0x468,je 1678e1,115278,113008,111242,110486,107963,120576,116540,108972,124107,123098
+0x18261d,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x83d",jb 182630,114017,114774,113008,109729,96360,108972,115530,120071,99891,124107
+0x18297f,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xb9f",ja 1829b9,113008,120071,115530,113260,112504,100900,96864,121080,124107,122089
+0x16fdcf,"Board::undo<(Rule)2, (Board::MoveType)0>+0x22f",je 16fdf0,114269,106197,106450,123855,116540,119566,99386,123602,119062,121584
+0x17cf5a,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x57a",ja 17d0b4,120071,114774,116792,119819,117548,118558,117548,123602,116540,123602
+0x16c5ed,"Board::move<(Rule)1, (Board::MoveType)0>+0x113d",jne 16c5fb,111747,113008,106702,117296,110486,115026,120576,121584,114522,111999
+0x16e29a,"Board::move<(Rule)2, (Board::MoveType)0>+0xcfa",jne 16e2a8,109729,115783,115026,118810,100396,116540,121080,113008,114017,98378
+0x16fadf,"Board::undo<(Rule)1, (Board::MoveType)0>+0x22f",je 16fb00,106450,98378,94594,99891,96360,91819,120071,83242,107458,96360
+0x175806,Search::HashTable::store+0x66,je 175a11,96612,98882,94342,100648,109476,111494,105440,108972,100396,118558
+0x16b1f1,"Board::move<(Rule)0, (Board::MoveType)0>+0xbd1",je 16b223,103170,100396,109981,111494,105945,118053,111999,104432,118053,114017
+0x1c2cba,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x25a,jne 1c2c5f,104179,116287,104432,116792,102414,109981,97873,102414,87783,107963
+0x1c2d24,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x2c4,je 1c2cbc,99891,109981,107458,113765,104432,102414,93332,104432,89296,115530
+0x177535,Search::MovePicker::generateEvaluatorMain+0x3f5,je 1776bd,81981,113765,93585,110233,97368,86270,91314,92828,92828,89296
+0x17a3b1,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x651",jl 17a3fb,104936,105945,96864,89801,111999,81729,97368,102414,98378,98882
+0x16b444,"Board::move<(Rule)0, (Board::MoveType)0>+0xe24",jne 16b489,99891,98630,107206,106954,94342,110990,101404,108468,93332,97873
+0x16fc4a,"Board::undo<(Rule)2, (Board::MoveType)0>+0xaa",jbe 16fc73,92324,100900,98882,96107,105440,108972,103927,110486,102918,103422
+0x1847c3,quickWinCheck<(Rule)2>+0x63,jne 18481b,109476,101909,100396,108972,107963,93332,96864,79711,97873,101404
+0x16fbd9,"Board::undo<(Rule)2, (Board::MoveType)0>+0x39",jbe 16fc73,102918,90558,91819,89549,99386,108972,87783,87783,107458,90810
+0x17cd30,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x350",je 17d14b,91567,108468,103422,104432,105945,98882,102414,86774,107963,107458
+0x1821f5,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x415",je 182c18,97368,101657,93080,108215,101909,92324,91314,93837,84756,81224
+0x17b202,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x14a2",je 17b27f,99891,96360,95098,93585,98882,99386,107963,93837,103927,97873
+0x16b326,"Board::move<(Rule)0, (Board::MoveType)0>+0xd06",je 16b358,104432,104936,102414,101657,106954,96360,99891,96864,106450,107458
+0x17cd48,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x368",je 17cd5e,93332,91314,104684,94089,97873,92324,86774,88288,93332,106450
+0x182401,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x621",jge 182f96,98378,97368,99386,97873,90306,100900,99891,98378,92324,106450
+0x17a1cc,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x46c",je 17b286,94846,96360,96360,100396,89296,91819,105945,92324,101404,90306
+0x17e2a4,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x18c4",jge 17ec29,105945,103422,96107,99134,87783,100396,94846,97873,96360,98378
+0x16e690,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0x390",jne 16e693,86522,79711,81981,78702,83747,89296,74666,76684,103927,88792
+0x17ad16,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xfb6",jne 17a602,87783,98882,103422,103675,78702,101404,88792,93837,88792,92324
+0x1786bf,Search::MovePicker::operator()+0x19f,jge 1789db,86522,96107,94594,93080,99891,102414,93837,99891,103422,90306
+0x1c277f,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x10f,jne 1c29f7,90558,94846,91819,87783,100396,86774,102918,79711,93837,91314
+0x1c26d1,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x61,jne 1c29ee,102666,99639,92071,99134,101404,88792,86270,99386,100900,99891
+0x182070,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x290",je 183090,83495,81224,91819,87783,95855,94846,94342,101909,93332,99386
+0x176540,Search::MovePicker::MovePicker<(Search::MovePicker::SearchType)2>+0x100,jae 17646e,101152,89549,85260,93585,92828,87783,91819,92828,85765,88792
+0x178721,Search::MovePicker::operator()+0x201,jne 1786e0,84756,85765,81477,96107,77188,86270,80720,89296,100396,87278
+0x17bd63,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x2003",jbe 17bd97,86522,91314,100143,100143,91819,96360,100396,89801,97873,92324
+0x1772b4,Search::MovePicker::generateEvaluatorMain+0x174,je 1772c3,89296,0,85260,0,80216,93837,84756,88792,98378,89801
+0x16e41e,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0x11e",je 16e452,80468,84756,79459,76180,90810,78702,89296,79711,97368,77188
+0x175648,Search::HashTable::probe+0x58,je 175659,78954,80720,76432,84504,75170,89801,75675,75170,96864,82234
+0x16c2c8,"Board::move<(Rule)1, (Board::MoveType)0>+0xe18",je 16c301,86522,90810,95855,94089,93332,87783,92828,84756,77693,89296
+0x16e62e,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0x32e",je 16e662,93585,92071,82486,94342,91314,88288,90810,95855,83242,92324
+0x1848d3,quickWinCheck<(Rule)2>+0x173,je 1849a2,81729,86774,85008,88288,83747,70126,92828,94342,71134,76180
+0x17585e,Search::HashTable::store+0xbe,je 17586f,85765,81477,81981,85008,86270,93837,79711,89296,80720,92828
+0x17a8dd,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xb7d",je 17b89c,80720,84252,93837,78702,86774,81729,91314,90306,86774,77693
+0x1bedbc,Evaluation::evaluate<(Rule)0>+0x1dc,jl 1bed92,87278,88540,87783,93332,87278,86270,89296,92324,86270,87278
+0x182cba,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xeda",ja 182f25,84252,81224,79206,76936,72144,85765,68612,92324,71639,78702
+0x1c27d1,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x161,jne 1c2a09,84504,88288,88540,73657,83242,72648,80720,92324,82738,68612
+0x170ae5,generate<(GenType)512>+0x55,je 170b98,80468,81477,79963,72900,89296,81224,74162,75170,76180,87278
+0x17afa2,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x1242",je 17a2c3,87278,76432,32288,33297,89296,31279,27748,28756,69621,27243
+0x16f95a,"Board::undo<(Rule)1, (Board::MoveType)0>+0xaa",jbe 16f983,79963,79206,75675,74414,82234,72144,70630,64576,88792,74162
+0x1705b7,generate<(GenType)19>+0x117,jne 1705d1,80720,84504,81224,75927,81729,86774,81729,88288,83242,88288
+0x1c2b80,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x120,jne 1c2cfe,53225,74918,60792,87278,58522,59531,53477,55495,57008,52972
+0x1c2875,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x205,jne 1c2892,75675,72648,77188,80972,74162,79711,85260,82234,80720,85260
+0x178763,Search::MovePicker::operator()+0x243,ja 178afc,71891,71387,70882,65585,78702,84756,67603,62558,78702,70126
+0x179fbe,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x25e",jne 17b302,72144,69621,72396,71891,60036,71134,76180,84756,79711,60540
+0x170a71,generateNeighbors<(GenType)16>+0x251,jb 170a33,81477,76936,76432,72900,64576,75675,76684,70126,76180,84252
+0x1c2703,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x93,jne 1c2a00,75927,77441,81224,71639,81224,75675,67603,84252,76684,68612
+0x17e925,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1f45",jne 17e259,65080,72900,73909,69116,70630,77188,83242,68612,72648,68612
+0x182172,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x392",je 182f5a,66090,70630,70882,78450,68612,83242,70126,67098,70630,70630
+0x16b2bf,"Board::move<(Rule)0, (Board::MoveType)0>+0xc9f",je 16b2f1,78198,77945,75927,82486,73657,81729,69621,78198,66090,73657
+0x17ac28,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xec8",jne 17c793,80720,72900,74414,80468,76684,82234,67603,78198,71639,74162
+0x17e549,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1b69",jbe 17e667,74414,74666,75927,77693,78702,82234,81729,67603,74162,66090
+0x178711,Search::MovePicker::operator()+0x1f1,jae 178c5e,67098,72900,72900,66342,81224,63062,81729,67603,66090,71134
+0x17ac79,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xf19",jb 17ae90,77945,79206,72648,72900,81224,81729,62558,79206,78198,81224
+0x17b076,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x1316",jbe 17b101,77188,70378,72396,70882,71639,70126,78702,81729,72144,74162
+0x17ac57,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xef7",jne 17ae1e,74414,76936,71639,73405,81224,76180,79206,71639,73657,79711
+0x1826a3,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x8c3",ja 182b1e,78702,71134,79963,70630,68108,77693,76684,63567,74666,63567
+0x16c5e5,"Board::move<(Rule)1, (Board::MoveType)0>+0x1135",jne 16c635,65080,69873,69369,66594,77693,69621,75675,79711,74162,64576
+0x1c2d2b,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x2cb,jne 1c2d51,62558,73909,70378,79459,76684,70630,63062,66090,72648,72648
+0x17637d,Search::MovePicker::MovePicker<(Search::MovePicker::SearchType)1>+0xfd,jae 1763a9,78702,68612,63819,64576,69621,70630,73657,66594,76684,67603
+0x1c2ac6,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x66,jne 1c2cf5,60792,77693,57765,78702,58018,75170,61044,57513,61044,56504
+0x1c2a27,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x3b7,jne 1c2a4b,63062,61297,57008,56000,65585,64072,78198,59531,65080,64072
+0x16c4a3,"Board::move<(Rule)1, (Board::MoveType)0>+0xff3",je 16c4dc,65080,66594,76684,65585,70126,62054,64576,75675,68612,66594
+0x17d17e,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x79e",je 17d27e,61297,70126,57765,63567,57008,51459,56000,62558,76684,64072
+0x1c2c88,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x228,jne 1c2ca6,68864,69369,75170,67603,61549,52468,66090,70630,67098,63062
+0x17a40e,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x6ae",jl 17a463,66846,68612,73909,71639,57008,63062,72648,71639,61044,61044
+0x16f028,"Board::move<(Rule)2, (Board::MoveType)3>+0x958",jae 16f06e,62054,66594,65837,62306,61549,65585,70126,52468,65585,72144
+0x1772bd,Search::MovePicker::generateEvaluatorMain+0x17d,je 177a2b,71134,0,60540,0,60036,67603,64576,65080,58522,65080
+0x17a0f2,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x392",je 17b1cd,71134,63315,69621,60792,50450,63062,69116,68108,59026,65080
+0x16c5f9,"Board::move<(Rule)1, (Board::MoveType)0>+0x1149",jne 16c644,54234,63062,55495,49441,60540,57513,70630,60540,48936,50450
+0x1d6892,(anonymous namespace)::findFlex4LineDefence+0x62,je 1d6a54,58522,47928,58270,62306,57008,70630,61044,63567,57513,56000
+0x17a4af,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x74f",je 17b1a3,65080,58270,63819,67603,66594,63567,70126,57008,66594,60540
+0x17e4db,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1afb",je 17ef97,62306,61044,62306,58018,62558,53477,67098,51459,70126,65585
+0x176204,Search::insertionBranchByScore+0x354,jb 1761d3,54990,49441,25225,26738,49441,21694,69621,26738,56504,29766
+0x170a7a,generateNeighbors<(GenType)16>+0x25a,jne 170a52,65333,54234,57765,61549,55495,56000,55495,69116,61044,64576
+0x170456,generate<(GenType)16>+0x126,jne 17046c,61549,62810,58774,59279,45910,68612,57008,50450,57513,55495
+0x179af8,Search::AB::HistoryTracker::updateBestmoveStats+0xe8,jne 179be1,49441,52972,54738,55747,59026,54486,68108,68612,53477,54486
+0x17e85f,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1e7f",jne 17e97f,64828,68360,58270,63567,52972,68612,58522,60036,64576,55495
+0x1f28f0,"(anonymous namespace)::vcfsearch<(Rule)0, ((anonymous namespace)::NodeType)2>+0x200",jge 1f2b8d,62810,64324,61297,62054,63062,67098,59531,61549,59026,60540
+0x17a10a,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x3aa",je 17a120,62306,58018,56756,53225,52972,66594,47928,55495,53982,56000
+0x17562f,Search::HashTable::probe+0x3f,je 1756d8,64072,64576,57513,59783,66090,64072,61044,63062,57513,53982
+0x170729,generate<(GenType)19>+0x289,jne 170743,60288,57008,63567,58774,61044,64072,62558,56000,65585,54990
+0x17f317,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x2937",jbe 17f343,57513,50954,53477,57513,61044,50450,53982,59531,51459,64072
+0x16c33f,"Board::move<(Rule)1, (Board::MoveType)0>+0xe8f",je 16c378,52468,61549,56252,56000,51459,63567,55495,63567,56504,55495
+0x16e2a6,"Board::move<(Rule)2, (Board::MoveType)0>+0xd06",jne 16e2e8,54738,51964,57513,55243,45910,53477,48936,45405,52972,63062
+0x17cbf1,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x211",jne 17d117,51711,58774,52468,51711,56000,50954,50954,49946,63062,54990
+0x176256,Search::insertionBranchByScore+0x3a6,jb 17623c,58270,54990,52216,53477,54486,50954,47928,56000,39856,62054
+0x16e489,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0x189",je 16e4bd,54486,56504,61549,53225,50954,52468,54486,46918,54486,54486
+0x1761e4,Search::insertionBranchByScore+0x334,je 176264,52972,49946,43387,43892,53982,44396,60036,47423,40864,43892
+0x183c08,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x1e28",jbe 183c3c,47675,48936,49946,47675,50954,49946,58522,49946,58018,54990
+0x17e887,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1ea7",jb 17e9e5,54486,54990,49693,50954,53982,50450,55495,58018,56000,40360
+0x17b176,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x1416",ret,45910,46666,45657,48180,37838,47928,49946,57513,40864,41369
+0x17cff0,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x610",jl 17e083,57261,49693,50450,53477,49441,56000,47928,48432,55495,53982
+0x16c42c,"Board::move<(Rule)1, (Board::MoveType)0>+0xf7c",je 16c465,50702,46918,41621,46918,56000,40864,40360,50954,56504,56000
+0x1830c3,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x12e3",je 183186,48180,48180,50198,44648,51964,44900,39856,50450,45405,55495
+0x1d61a4,(anonymous namespace)::findFlex4CompletionSquare+0x54,je 1d621c,54234,49441,55243,51207,45405,48432,43892,48432,44900,51459
+0x179006,Search::MovePicker::scoreAllMoves<(Search::MovePicker::ScoreType)3>+0x226,je 179075,42126,43387,40360,44396,45910,43387,45405,47423,44900,54486
+0x17a326,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x5c6",jl 17bda6,54234,54234,46666,45657,48936,48432,52468,46918,40864,40360
+0x17cc2b,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x24b",jne 17d1f1,44396,52468,54234,46666,45910,52468,44900,46918,45910,49946
+0x1f2a60,"(anonymous namespace)::vcfsearch<(Rule)0, ((anonymous namespace)::NodeType)2>+0x370",jl 1f2a8d,44648,46666,54234,45153,43892,47928,46918,45910,48936,47423
+0x1d61e4,(anonymous namespace)::findFlex4CompletionSquare+0x94,jne 1d6559,45405,47423,45405,44648,49946,41369,36828,52468,35315,52972
+0x17ce31,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x451",je 17d288,41117,40612,35567,40612,45910,39856,40360,51964,33297,42882
+0x17596f,Search::HashTable::store+0x1cf,jge 175a30,39856,44900,46666,43892,46414,45405,48936,41369,51459,46918
+0x176347,Search::MovePicker::MovePicker<(Search::MovePicker::SearchType)1>+0xc7,jne 1763f8,49189,48432,45405,50954,43387,44900,45910,49946,41369,48432
+0x17a61d,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x8bd",jne 17a657,43892,45405,46162,45657,40360,44396,46414,45910,50954,43892
+0x18264f,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x86f",je 1835d2,43387,38342,45657,40360,42882,37838,42378,45405,50954,35315
+0x182888,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xaa8",jne 184559,44648,46666,40360,42126,38342,31279,47423,41874,50954,48432
+0x182f0e,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x112e",jbe 182fd6,50198,48432,46162,44396,38342,44396,40360,41369,48936,38342
+0x17a7c9,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xa69",jne 17ad50,33549,39099,29766,33549,36324,31784,49441,28756,36828,30270
+0x17ad06,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xfa6",jne 17b366,46918,44396,42630,43387,39856,46918,49441,41369,45910,41369
+0x18248e,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x6ae",ja 18249e,43387,41369,47928,41874,49441,49441,41369,43892,39351,44396
+0x17a625,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x8c5",jl 17a657,44900,35820,30522,32036,33802,35315,42378,35820,48936,36828
+0x16e2ba,"Board::move<(Rule)2, (Board::MoveType)0>+0xd1a",jne 16e2f4,45657,43892,46918,41369,45405,35315,46918,46918,46918,48432
+0x182987,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xba7",jne 1823b4,41874,45405,40864,33802,48432,38342,31784,39856,37838,34810
+0x1787f7,Search::MovePicker::operator()+0x2d7,ja 178801,36828,40864,42126,48180,44900,33802,42882,35820,36828,42882
+0x17a7af,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xa4f",jl 17a860,40612,29261,33297,29766,47423,36828,32792,27748,41874,39351
+0x182977,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xb97",jne 1832b6,31784,43135,41369,36324,37838,46918,41369,35820,42882,40360
+0x1be8b5,Evaluation::classifyPolicyContext+0x35,je 1be8ba,42126,46162,44900,46918,41874,45405,44396,43892,39856,41369
+0x16e55e,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0x25e",je 16e592,42882,37585,36576,31279,39351,39351,40360,31279,39856,46414
+0x17cd58,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x378",je 17d147,36576,38090,40360,32288,32792,40864,38846,36324,29766,45910
+0x1d5d78,generateNeighbors<(GenType)20>+0x198,je 1d5c1b,36576,40864,39099,32036,45910,32792,40360,41369,34306,40360
+0x177ca7,Search::MovePicker::generateEvaluatorMain+0xb67,je 177e2a,39856,0,44900,0,45405,32792,42882,37838,35315,36828
+0x17600f,Search::insertionBranchByScore+0x15f,jne 175fd7,38846,28756,39351,41369,32288,41369,40864,44396,40360,40864
+0x16e5c9,"Bitboard::forEachStencilWord<Board::move<(Rule)2, (Board::MoveType)0>(Pos)::{lambda(int, unsigned long)#1}>+0x2c9",je 16e5fd,43387,39856,38090,39603,42882,33297,43892,36828,38342,39351
+0x178f8e,Search::MovePicker::scoreAllMoves<(Search::MovePicker::ScoreType)3>+0x1ae,je 179075,40864,35315,43639,35567,29261,34810,40360,40360,41874,34810
+0x1c2b27,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0xc7,je 1c2cbc,27243,43387,28504,38090,24720,26738,29261,26234,24216,22198
+0x179b03,Search::AB::HistoryTracker::updateBestmoveStats+0xf3,jg 179c8e,33297,32036,33802,33297,37333,34306,42882,32288,27243,42378
+0x17a84b,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xaeb",ja 17b483,38594,42882,30270,28756,34306,32288,34306,35820,34306,34306
+0x17ac62,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xf02",jne 17ae45,42630,34810,42126,36576,33802,34810,39856,42882,41369,35315
+0x175869,Search::HashTable::store+0xc9,je 175a1b,40360,37081,38342,42378,35315,35820,38342,38342,41874,40360
+0x1b1e0,_init+0x11e0,,11604,10090,30522,29766,10090,16144,41874,17153,22198,18666
+0x17e86f,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1e8f",jne 17e9a6,31531,33802,25982,25225,35315,36828,34810,36324,41874,37838
+0x1bf046,Evaluation::evaluate<(Rule)2>+0x206,jl 1bf01c,35820,37838,37333,34558,36324,41874,39351,33802,41369,40360
+0x176160,Search::insertionBranchByScore+0x2b0,jne 17612a,41621,35315,33549,35315,39856,35820,36324,34810,40360,24216
+0x17891c,Search::MovePicker::operator()+0x3fc,ja 17892a,39856,24216,41621,21441,32792,36324,35315,37838,38342,38342
+0x17a83b,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xadb",je 17a860,35315,38342,38342,39603,33802,39856,36324,40864,35820,38846
+0x168c79,Evaluation::mix9svq::starBlock+0x179,jb 168c20,9333,9838,40612,37333,12612,40360,13622,17153,15135,35820
+0x182088,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x2a8",je 18209e,34054,38342,40612,34054,36324,35315,39351,39351,34810,39351
+0x17cd70,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x390",je 17cd86,31279,33297,37081,40360,39351,32288,38342,36828,34306,37838
+0x17e096,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x16b6",jl 17e0d7,38342,38342,34810,40360,31784,36324,36324,39856,36324,32792
+0x17e26f,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x188f",jne 17e2aa,35315,39351,39099,40108,31784,31784,37333,35315,40360,36828
+0x182d54,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xf74",jl 182d9b,34054,36828,35567,36324,32288,37333,35820,34306,40360,39351
+0x17e12c,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x174c",je 17ecde,34558,39351,37081,31531,32792,26738,32288,35820,28756,38342
+0x1763a4,Search::MovePicker::MovePicker<(Search::MovePicker::SearchType)1>+0x124,je 1763f0,34558,32540,33297,38090,38846,37333,29766,29261,35315,37838
+0x1d5d67,generateNeighbors<(GenType)20>+0x187,jne 1d5dff,33549,32540,34810,35315,38846,28756,31784,34810,31784,30270
+0x1763d5,Search::MovePicker::MovePicker<(Search::MovePicker::SearchType)1>+0x155,ja 176350,36072,35063,35063,31531,24720,29766,34306,36324,35315,38342
+0x1ded1a,Search::MovePicker::scoreAllMoves<(Search::MovePicker::ScoreType)0>+0x1ca,jne 1ded38,33297,31027,35063,36072,28756,30270,27243,28756,38342,27748
+0x170b9f,generate<(GenType)512>+0x10f,je 170ce5,31027,33297,25730,25982,37838,31279,35315,31784,33802,30774
+0x17912b,Search::MovePicker::scoreAllMoves<(Search::MovePicker::ScoreType)3>+0x34b,je 179257,37838,24720,32288,33297,29261,36828,35820,23712,35315,26234
+0x1f6ee0,"(anonymous namespace)::vcfsearch<(Rule)1, ((anonymous namespace)::NodeType)2>+0x200",jge 1f7167,35567,35315,36576,34558,35820,32792,37838,35315,37333,33297
+0x182554,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x774",jl 1825e0,21441,31027,34810,30270,25225,34306,30270,32288,37333,30270
+0x1d6a04,(anonymous namespace)::findFlex4LineDefence+0x1d4,jne 1d6a37,26234,30774,31784,28000,21189,29766,26234,19676,37333,35315
+0x1a840,_init+0x840,,26486,37081,27748,29766,27243,28252,24720,30774,27243,32792
+0x1e5a21,Search::AB::HistoryTracker::updateTTMoveStats+0x131,jbe 1e5aca,29009,30270,26486,37081,34306,26738,25730,36324,34306,33802
+0x1778fe,Search::MovePicker::generateEvaluatorMain+0x7be,je 17795b,34810,0,25730,0,31279,29261,16648,29261,31784,36828
+0x17a8ba,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xb5a",je 17b4a5,32036,31784,26486,30522,32288,26234,25225,36828,29261,26234
+0x16f063,"Board::move<(Rule)2, (Board::MoveType)3>+0x993",jne 16efd0,32792,30522,33297,35820,31279,29261,36324,33802,32792,31279
+0x1758ae,Search::HashTable::store+0x10e,je 1758bf,31279,33549,26486,30018,29261,32288,36324,26738,27748,27243
+0x17a450,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x6f0",jae 17b45e,34306,28252,34558,36324,32792,35820,23207,32792,34306,27748
+0x17566c,Search::HashTable::probe+0x7c,je 175681,29261,28000,34558,36072,25730,32288,23207,32288,27243,24216
+0x1c2c01,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x1a1,je 1c2cbc,18414,36072,25477,27748,23207,25225,23207,22702,21189,23207
+0x1825c5,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x7e5",je 1825e0,26738,28504,27748,29261,35315,23712,23712,35820,22702,31784
+0x1828bd,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xadd",je 182b14,34306,33549,35063,31784,31784,34810,28252,35820,33297,27243
+0x1828f1,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xb11",jb 182a1e,31784,31279,27495,25730,35820,33297,29261,28252,33802,35820
+0x1bedc4,Evaluation::evaluate<(Rule)0>+0x1e4,jg 1bed92,32540,33297,29261,32288,32792,34306,22702,29766,35820,31279
+0x1e5904,Search::AB::HistoryTracker::updateTTMoveStats+0x14,jb 1e5a27,25477,27243,22702,26234,28756,35820,28252,29766,25225,21189
+0x1763df,Search::MovePicker::MovePicker<(Search::MovePicker::SearchType)1>+0x15f,ja 176350,25477,25982,24973,27748,29261,25730,25730,35315,25225,24216
+0x17795e,Search::MovePicker::generateEvaluatorMain+0x81e,jae 17803c,26234,0,33045,0,30270,22198,32288,31279,35315,28252
+0x17cf66,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x586",jl 17f352,29766,29766,34558,30270,32792,35315,27748,26234,24216,27243
+0x1fafb0,"(anonymous namespace)::vcfsearch<(Rule)2, ((anonymous namespace)::NodeType)2>+0x200",jge 1fb23a,25982,24216,28756,26486,35315,22702,29261,27748,26738,26234
+0x16754c,Evaluation::mix9svq::Accumulator::evaluateValue+0xfc,je 167575,31531,32036,35063,32036,28252,28756,30774,28756,30774,34306
+0x170b1b,generate<(GenType)512>+0x8b,jae 170ca3,24720,28756,25477,20937,34810,20180,23207,25225,25730,30774
+0x178a01,Search::MovePicker::operator()+0x4e1,jne 17881d,32288,25477,30522,28252,33297,34810,28756,28252,27243,32288
+0x17a3ea,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x68a",jb 17b13d,25225,27748,24468,30018,30774,27243,26738,30270,30270,34810
+0x1d5c19,generateNeighbors<(GenType)20>+0x39,jne 1d5c22,24973,25982,21946,34810,22198,31784,23207,28756,29766,27243
+0x175b85,Search::radixSortByScore+0x145,jne 175b20,26486,28756,27748,27748,24216,25225,34306,30270,24720,29261
+0x175ceb,Search::radixSortByScore+0x2ab,jne 175ca0,30018,26234,23964,29513,31279,34306,27748,26234,26738,19676
+0x17b633,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x18d3",je 17b6c2,27495,30774,32036,26991,30270,30270,30270,28756,34306,25225
+0x17ec18,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x2238",jbe 17ec62,34306,21189,33549,28504,27243,25730,30774,31279,34306,29766
+0x1c272c,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0xbc,je 1c28a7,26234,24216,28252,28252,32792,34306,26234,32288,31784,26234
+0x1c2823,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x1b3,jne 1c2a55,30522,24720,33045,26234,34306,31279,30270,30270,27243,33297
+0x175657,Search::HashTable::probe+0x67,je 1756d4,29261,33802,34054,25982,30774,30774,27243,30774,29766,31784
+0x17003a,"Board::undo<(Rule)2, (Board::MoveType)3>+0x1aa",jne 16fff0,28000,28504,31784,28504,24216,25225,25225,33802,30270,28252
+0x1718ba,generate<(GenType)512>+0xe2a,jge 1718f0,28252,26486,27748,28000,28252,20684,32792,32792,33802,31279
+0x178a8f,Search::MovePicker::operator()+0x56f,jne 17893c,29261,26991,31027,24468,31784,26738,32288,26738,24216,33802
+0x1823cd,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x5ed",jne 182407,27748,26234,29261,26991,26234,32288,32792,20684,33802,25730
+0x1deb9b,Search::MovePicker::scoreAllMoves<(Search::MovePicker::ScoreType)0>+0x4b,je 1deba0,24468,29513,28504,25225,32288,33802,18666,21189,25730,32792
+0x1823d6,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x5f6",jl 182407,33549,27243,25225,27748,30774,22198,28756,27243,30774,27748
+0x17ac87,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xf27",jbe 17b2da,22198,23964,24468,26234,24216,23712,22702,22198,23207,33297
+0x170569,generate<(GenType)19>+0xc9,je 170783,28252,30018,31027,27243,28252,32792,28756,29766,22702,30270
+0x17e412,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1a32",jne 17e630,27495,25225,27243,23964,23712,32792,29261,29766,25225,26738
+0x182db1,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xfd1",jl 182e07,24468,21946,27495,25477,23712,23712,28756,28252,27748,32792
+0x1c27f8,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0x188,je 1c28a7,25225,23207,26991,25730,21694,23207,30774,32792,27243,27748
+0x1f2ab1,"(anonymous namespace)::vcfsearch<(Rule)0, ((anonymous namespace)::NodeType)2>+0x3c1",jae 1f2b5a,29766,26234,26991,30522,23712,32792,26738,25225,26738,26738
+0x178fca,Search::MovePicker::scoreAllMoves<(Search::MovePicker::ScoreType)3>+0x1ea,je 179075,24720,30270,27495,20937,32288,24216,30774,27748,22198,23712
+0x1f2259,quickWinCheck<(Rule)0>+0x99,jne 1f227d,24468,32036,26234,26738,29766,29261,30270,24216,30774,30270
+0x175a09,Search::HashTable::store+0x269,jge 17593c,28504,30522,31531,31279,24720,27748,31784,31279,29261,30270
+0x182e59,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x1079",jne 183176,26991,24216,27495,28252,31784,24216,25730,25730,24216,26738
+0x175c74,Search::radixSortByScore+0x234,jb 175c40,25225,31279,23459,25982,31279,30774,22702,25225,27748,25730
+0x17a911,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xbb1",jle 17aa30,17910,13874,31027,24973,19676,26738,16144,27243,15640,27748
+0x1c2afb,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x9b,jne 1c2d07,31027,29009,25982,31027,25225,25730,30774,26738,23712,25225
+0x17a11a,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x3ba",je 17b276,19928,24216,20180,19676,19171,30774,19676,22702,18666,25225
+0x182571,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x791",je 1825a1,20684,19423,17658,21189,19676,19171,17153,30774,21694,22702
+0x1c2bd8,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x178,jne 1c2d10,23964,19928,24216,30522,15640,22198,25730,21694,19171,25730
+0x175c2e,Search::radixSortByScore+0x1ee,jne 175bf0,24720,27243,29009,28000,22198,26234,27748,24720,30270,18666
+0x178691,Search::MovePicker::operator()+0x171,jne 178cba,26991,26486,29261,24216,24720,22198,21189,27748,29766,24216
+0x184807,quickWinCheck<(Rule)2>+0xa7,jne 18482b,28252,25225,29766,25730,23712,24216,28252,28756,27748,21694
+0x1d6a8c,(anonymous namespace)::findFlex4LineDefence+0x25c,jne 1d6898,27495,23964,26486,25982,29766,28756,25730,28252,27748,22198
+0x170b08,generate<(GenType)512>+0x78,jae 170c61,21946,25225,25225,22955,22198,25730,24216,21189,29261,25225
+0x18304f,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x126f",ret,26738,27495,26738,22955,18666,22702,25225,29261,20684,28252
+0x17290a,generate<(GenType)1025>+0xfba,jge 172940,25982,26738,28504,22955,19171,23207,25730,23207,24216,20180
+0x175d30,Search::radixSortByScore+0x2f0,jb 175d00,25225,22955,25477,23207,28252,26234,25730,27243,27748,22702
+0x175db9,Search::radixSortByScore+0x379,jne 175d50,23964,21694,22450,23712,24720,24720,25730,24720,28252,27243
+0x1bf04e,Evaluation::evaluate<(Rule)2>+0x20e,jg 1bf01c,23207,18162,25225,19928,24216,28252,24216,17658,16648,22702
+0x16f033,"Board::move<(Rule)2, (Board::MoveType)3>+0x963",jae 16f07e,23964,22198,22955,20684,23207,26234,22702,18666,26234,27748
+0x17af54,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x11f4",jge 17af72,20684,15387,15387,17153,16144,17153,21189,15135,27243,18666
+0x17e44c,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1a6c",ja 17ee31,23207,17658,15640,22198,27243,18666,23712,19676,23207,20684
+0x17ecdd,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x22fd",ret,21441,21694,24216,26234,24720,20180,21694,23207,23712,27243
+0x1d61c5,(anonymous namespace)::findFlex4CompletionSquare+0x75,jne 1d621c,24216,22450,22450,27243,23207,21189,24216,24720,25225,22702
+0x1c2b30,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0xd0,jne 1c2d19,19423,23459,22198,26991,22198,23207,18162,18162,15640,23712
+0x1c2c30,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluatePolicy+0x1d0,jne 1c2d5b,19928,26991,17153,20432,21694,19676,23207,20180,14630,20180
+0x1a530,_init+0x530,,23964,18162,18414,14126,23207,16648,26738,22702,22702,25730
+0x17ae7d,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x111d",jbe 17b373,21946,22955,18666,22450,25225,21189,23207,26738,22198,20180
+0x167b95,Evaluation::mix9svq::Accumulator::evaluateValue+0x745,jne 167b40,17658,17405,11604,10847,26234,7063,12108,18162,12108,10090
+0x184910,quickWinCheck<(Rule)2>+0x1b0,jne 1848d0,24973,22198,25225,25982,22702,21694,21694,22702,22198,19171
+0x17189a,generate<(GenType)512>+0xe0a,je 1716af,17910,19676,13369,14126,20180,12108,6054,25225,12612,12108
+0x17b29d,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x153d",je 17a1d2,17910,24973,17405,21694,17658,19676,21189,19171,25225,21694
+0x1c2735,Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>::evaluateValue+0xc5,jne 1c2a12,24720,22955,18162,19423,12612,22198,21694,18666,24216,25225
+0x1706d9,generate<(GenType)19>+0x239,je 170783,17910,22955,20432,15387,17658,18162,24720,20684,22702,21694
+0x17a82f,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xacf",jg 17a602,21694,16396,16648,18919,24720,13622,17658,14126,15640,21694
+0x1828da,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xafa",jne 182bff,18666,20684,21946,24720,20684,16648,19676,15640,17658,24216
+0x182cc6,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xee6",jl 183c46,15135,21189,17153,23964,12612,15640,14630,17658,24720,19171
+0x1d61ff,(anonymous namespace)::findFlex4CompletionSquare+0xaf,jne 1d6566,20937,23207,22955,20684,24216,21694,24720,18666,22702,15640
+0x170bbf,generate<(GenType)512>+0x12f,je 170d59,24468,18414,22450,23459,21189,22702,22702,22702,23207,20180
+0x179c12,Search::AB::HistoryTracker::updateBestmoveStats+0x202,jle 179afe,17153,17658,18162,16144,17153,24216,13117,15640,13117,19171
+0x17ac6e,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0xf0e",jne 17ae70,15387,23207,13622,18162,19676,17153,19171,18666,23207,24216
+0x170608,generate<(GenType)19>+0x168,je 1705b9,15135,20937,22702,22702,19676,22702,15640,21189,18162,23712
+0x170af5,generate<(GenType)512>+0x65,jae 170c2b,19423,22450,16901,18414,21189,21189,20684,17153,23712,23712
+0x178066,Search::MovePicker::generateEvaluatorMain+0xf26,je 1780ca,21694,0,14126,0,21694,18666,19171,19676,23712,17658
+0x17807f,Search::MovePicker::generateEvaluatorMain+0xf3f,je 1780ca,23459,0,23207,0,21189,21189,17153,18666,21694,23712
+0x17b080,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x1320",je 17b7a3,19676,16144,18414,16901,18162,20180,15640,19676,23712,17658
+0x17e826,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1e46",jne 181501,18666,19676,20684,17910,16648,18162,15135,23207,23712,19171
+0x1847e8,quickWinCheck<(Rule)2>+0x88,jne 184851,22450,19423,23712,19676,17658,22702,18666,22198,21694,20684
+0x169673,"Evaluation::simd::detail::Affine<528, 64, signed char, 64, (Evaluation::simd::InstructionType)3, void>::forward<false, true, false, false, false>+0x103",jne 1695f0,14630,23459,15892,18919,20684,15640,16648,10594,19171,17658
+0x17a132,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x3d2",je 17a148,23459,18414,21189,15387,15640,20684,19676,16144,18162,16144
+0x1d6255,(anonymous namespace)::findFlex4CompletionSquare+0x105,je 1d6294,17405,19423,18414,19928,22198,23207,17153,19676,21694,17658
+0x1d6597,(anonymous namespace)::findFlex4CompletionSquare+0x447,jne 1d65c8,18666,20684,18414,19676,14630,16648,23207,20684,21189,22198
+0x1deddf,Search::MovePicker::scoreAllMoves<(Search::MovePicker::ScoreType)0>+0x28f,jne 1ded55,22198,19676,20180,19676,23207,10090,15640,19676,16648,21694
+0xf625d,(anonymous namespace)::classifyMove<(Rule)0>+0xd,ja f626e,16396,22955,20180,17910,20684,16648,20684,18666,16144,19171
+0x175964,Search::HashTable::store+0x1c4,je 1759dd,12612,11856,21441,18919,10594,16144,22198,16144,22702,14630
+0x178949,Search::MovePicker::operator()+0x429,jne 1785fe,15892,16648,13369,18414,15135,16144,15135,22702,18162,14126
+0x17e4bc,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1adc",je 17ee51,22198,18666,20937,16901,19171,17153,21694,20180,17658,20180
+0x1825d5,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x7f5",ja 1834a0,19423,16396,17405,17910,14630,16144,22198,21189,17658,17153
+0x17b2e7,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x1587",jb 17ae90,21946,20180,19423,19676,19676,19676,20684,17153,16144,20684
+0x171a79,generate<(GenType)1025>+0x129,je 171ad0,20937,14883,18162,17405,15135,16648,14126,20180,11099,21694
+0x1776d8,Search::MovePicker::generateEvaluatorMain+0x598,jl 177510,17910,12865,16396,18666,13622,16648,18666,15135,21694,15135
+0x17b0e4,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x1384",jne 17b794,18666,15640,12360,18414,21694,16144,19171,11604,14630,13622
+0x17e279,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1899",jl 17e2aa,16396,14630,15387,14630,21694,12108,17153,18162,17658,14126
+0x182d8a,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xfaa",jb 183010,17153,16144,16901,18162,19171,16648,16648,11099,21694,16648
+0x1d7da5,"freestyleFourCompletionOffset(Board const&, Pos, Color, int)::{lambda(int)#1}::operator()+0x65",jne 1d7e79,20432,20180,17153,18919,18666,20684,19676,19171,21694,18666
+0x17e400,"(anonymous namespace)::search<(Rule)1, ((anonymous namespace)::NodeType)2>+0x1a20",jl 17e460,16901,16901,17910,12612,14126,10090,15135,16648,21189,12108
+0x182679,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x899",jle 1826b0,20180,18919,16144,15387,20180,16648,19676,12108,19171,21189
+0x182f6e,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0x118e",je 182178,19676,18162,20432,15135,14126,19171,21189,17658,20684,20180
+0x1e59a9,Search::AB::HistoryTracker::updateTTMoveStats+0xb9,jne 1e5a27,19171,19423,19171,18666,19171,19676,20684,21189,14630,12108
+0x166fb1,Evaluation::evaluate<(Rule)1>+0x1f1,jl 166f72,20432,17153,19928,20937,17153,16648,12108,20180,19676,15640
+0x179c03,Search::AB::HistoryTracker::updateBestmoveStats+0x1f3,je 179c0d,19676,20937,18919,17405,18666,19676,18162,16648,19171,17153
+0x1fb111,"(anonymous namespace)::vcfsearch<(Rule)2, ((anonymous namespace)::NodeType)2>+0x361",jl 1fb13b,12865,17153,20937,15640,17658,19171,16144,16648,12108,20180
+0x170558,generate<(GenType)19>+0xb8,jne 1706df,15892,15640,13369,16396,11099,18162,14126,13622,20684,18162
+0x170baf,generate<(GenType)512>+0x11f,je 170d1b,20180,16144,16901,20180,17658,20684,14126,15640,20684,13622
+0x17c817,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x2ab7",jb 17c83f,18162,15892,13117,15640,16648,12612,12612,19676,20684,13117
+0x1829f0,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xc10",ja 182a1e,13622,15387,16144,13117,17153,18162,15640,12612,20684,16648
+0x1d697d,(anonymous namespace)::findFlex4LineDefence+0x14d,jne 1d69bf,7063,7568,9838,7820,5045,9586,19171,8072,20684,12612
+0x1f6ac1,quickWinCheck<(Rule)1>+0xa1,jne 1f6ae5,17658,14630,12360,14378,15135,20684,18162,15640,20684,16144
+0x1691dc,"Evaluation::mixnet::GroupedEvaluator<Evaluation::mix9svq::MixEvaluator<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Weight<Evaluation::mix9svq::VQMapping>, Evaluation::mix9svq::Accumulator>::beforeMove+0xcc",jne 1691e8,20432,17910,17910,15892,16144,16144,14126,17658,15135,16144
+0x1828ff,"(anonymous namespace)::search<(Rule)2, ((anonymous namespace)::NodeType)2>+0xb1f",ja 18326d,14630,20432,15640,14883,18666,15135,13117,17658,10594,18162
+0x171a57,generate<(GenType)1025>+0x107,je 172133,13874,14630,16144,15135,20180,16144,16648,16144,14126,17153
+0x179f9d,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x23d",jne 17b5b2,16648,13622,14378,16396,20180,15640,17658,16648,14630,15135
+0x17a3db,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x67b",jne 17a3fb,16901,14126,14630,15640,15135,16144,19171,12108,14126,20180
+0x17b675,"(anonymous namespace)::search<(Rule)0, ((anonymous namespace)::NodeType)2>+0x1915",jne 17b630,14630,13874,13622,10342,10594,10090,16144,14126,20180,16648
+2041 sites below 20180,,,3349376,3141522,3370817,3139756,3306998,3187936,3332727,3299934,3280764,3238386

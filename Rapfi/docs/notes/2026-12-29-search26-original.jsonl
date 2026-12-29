@@ -1,0 +1,10 @@
+{"pair": 1, "arm": "off", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6146269670, "instructions:u": 9379261583, "branch-misses:u": 10610642}
+{"pair": 1, "arm": "on", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6413747373, "instructions:u": 9381029440, "branch-misses:u": 11119287}
+{"pair": 2, "arm": "on", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6120208129, "instructions:u": 9381029310, "branch-misses:u": 10792683}
+{"pair": 2, "arm": "off", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6074078865, "instructions:u": 9379261647, "branch-misses:u": 10601480}
+{"pair": 3, "arm": "off", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6151657910, "instructions:u": 9379261775, "branch-misses:u": 10703072}
+{"pair": 3, "arm": "on", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6324333008, "instructions:u": 9381029381, "branch-misses:u": 10886909}
+{"pair": 4, "arm": "on", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6034728391, "instructions:u": 9381029494, "branch-misses:u": 10856401}
+{"pair": 4, "arm": "off", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 5994052572, "instructions:u": 9379261876, "branch-misses:u": 10627294}
+{"pair": 5, "arm": "off", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6184861013, "instructions:u": 9379262059, "branch-misses:u": 10850696}
+{"pair": 5, "arm": "on", "nodes": 731188, "digest": "d4b70bff7353bbb4d415659e4a652b5b0dac07b2f418eeb9a65f2e45bfd3db47", "cycles:u": 6166002682, "instructions:u": 9381029692, "branch-misses:u": 10852078}

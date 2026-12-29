@@ -57,11 +57,18 @@ safe; they are not paperwork, and none of them scales with the size of the chang
 
 | Check | Nodes / Hash | Valid since |
 |---|---|---|
-| Built-in `BENCH` (classical alpha-beta) | `13847260 / faff749a` | 2026-12-26, SEARCH-19 and SEARCH-20 |
-| Network `BENCH` (`build/yixin-net/config.toml`, mix9svq alpha-beta) | `3640842 / d0c6a886` | 2026-12-26, SEARCH-19 and SEARCH-20 |
+| Built-in `BENCH` (classical alpha-beta) | `13849671 / b3f429d2` | 2026-12-28, [SEARCH-23](../todo/SEARCH-23-null-move-stale-patterns.md) |
+| Network `BENCH` (`build/yixin-net/config.toml`, mix9svq alpha-beta) | `3678521 / 6c2f3346` | 2026-12-28, [SEARCH-23](../todo/SEARCH-23-null-move-stale-patterns.md) |
 | MCTS and VCN goldens | no fixed value: compare against a base binary | |
 
-Measured with clang on SSE, AVX2, AVX512 and AVX512+VNNI: all four agree. Before SEARCH-19 the values
+SEARCH-23 cleared both attack patterns on a null move. This changed the alpha-beta
+trees on Clang AVX512+VNNI from `13847260 / faff749a` (classical) and `3666497 / 54ea0af6`
+(network). The subsequent removal of the PERF-05 early-break reset preserved both signatures.
+
+[SEARCH-24](../todo/SEARCH-24-small-upstream-fixes.md) changed only the fourth
+Freestyle position on Clang AVX512+VNNI. The previous
+network signature was `3640842 / d0c6a886`. The SEARCH-20 baselines agreed on SSE, AVX2,
+AVX512 and AVX512+VNNI. Before SEARCH-19 the values
 were `17621937 / 8c1f72e5` and `4587838 / 4447fd06` (SSE and AVX2 network: `4587846 / 67932b03`; the
 cause of that difference is unknown, so the ISAs may differ again). Older todo records use the
 built-in value `16733809 / 4621a98a` (2026-09-09).

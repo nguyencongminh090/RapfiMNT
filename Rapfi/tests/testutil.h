@@ -38,15 +38,20 @@ extern int testsPassed;
         std::fflush(stdout);                            \
     } while (0)
 
-/// RAII redirect of std::cin from a fixed string, restored on scope exit. Used by
-/// the protocol-level parsing tests to feed a "YXANALZ ..." token stream.
+/// RAII redirect of std::cin from a fixed string. The buffer and the state flags are restored on
+/// scope exit. Used by the protocol-level parsing tests to feed a "YXANALZ ..." token stream.
 struct ScopedCin
 {
-    std::istringstream iss;
-    std::streambuf    *saved;
+    std::istringstream     iss;
+    std::ios_base::iostate savedState = std::cin.rdstate();  // rdbuf() below clears it
+    std::streambuf        *saved;
 
     explicit ScopedCin(std::string s) : iss(std::move(s)), saved(std::cin.rdbuf(iss.rdbuf())) {}
-    ~ScopedCin() { std::cin.rdbuf(saved); }
+    ~ScopedCin()
+    {
+        std::cin.rdbuf(saved);
+        std::cin.clear(savedState);
+    }
 };
 
 /// RAII capture of everything written to std::cout during the scope. The captured

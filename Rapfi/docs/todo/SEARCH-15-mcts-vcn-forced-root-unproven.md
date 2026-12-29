@@ -1,6 +1,9 @@
 # SEARCH-15 — MCTS does not prove P4 VC3 / VC2 at a forced root
 
-**Status:** done 2026-11-09 (investigation only, no production change). Cause found: the Part C runs had a 32 MB MCTS graph budget, the graph closed after about 2.3M visits (VC3) / under 0.3M visits (VC2), and a closed graph cannot finish a proof. With enough memory MCTS proves P4 VC3 (`-M8`) and VC2 (`+M15`..`+M17`) at the unchanged defaults. Not worth a search fix, see Findings. Recorded 2026-11-09 by the user. Follow-up of SEARCH-13 (partly done).
+**Status:** done 2026-11-09, rechecked 2026-12-28. Investigation only. The original Part C
+graph closed under a 32 MiB budget before either proof finished. After VCN-04 and SEARCH-16,
+VC3 proves at 32 MiB with enough visits. VC2 still benefits from more memory.
+See the [current results](#recheck-2026-12-28). Follow-up of SEARCH-13.
 
 **Class:** B (MCTS search behaviour, VCN mode only). Investigation only; no fix is recommended.
 
@@ -145,3 +148,71 @@ than a quarter of a million graph nodes (VC3) and about 0.5-1.6M nodes (VC2), wh
   Only docs (`TODO.md`, `instruction.md`, this file, a pointer in SEARCH-13) changed.
 - The diagnostic (`diag15.cpp`) lives only under `build/search15/`; no diagnostic code was added to `tests/` or the repo.
 - Caveat: 1-thread runs, one run each; node counts are deterministic for one thread, times are not.
+
+## Recheck (2026-12-28)
+
+The November measurements apply to `443204a`. Since then, [VCN-04](VCN-04-false-positive-win.md)
+replaced defender pass edges with a test at the leaf, and [SEARCH-16](SEARCH-16-mcts-node-reclaim.md)
+enabled reclamation during search. The original harness was gone. This rerun used the current
+working tree (`1d9f311` plus local changes), AVX-512 VNNI PGO binary (SHA-256 prefix
+`2afab7896af9f565`) and Freestyle Mix9SVQ weights (`6bc0d1b0ff8e1d85`).
+
+Use P4 from [vcn_measure.sh](../../tests/vcn_measure.sh) on a fresh 15×15 board, rule 0,
+one thread. From `build/yixin-net`, use `--config` with a copy of `config_mcts.toml`
+and set `coord_conversion_mode = "none"`. Set `INFO MAX_MEMORY` in bytes and
+`INFO MAX_NODE` before `YXBOARD`, then send
+`YXVCN 3` or `YXVCN 2`. Wait for `12,9` (M10) before `END`. Each row used a fresh process.
+The graph counts below came from a temporary reader linked to the same engine objects
+that followed child pointers after the workers stopped.
+
+| Level | MCTS visits | 32 MiB | 1 GiB |
+|---|---:|---|---|
+| VC3 | 10M | −1609 | −1609 |
+| VC3 | 40M | `-M8` | Unmeasured |
+| VC2 | 10M | +720 | `+M15` |
+
+**VC3.** Alpha-beta first reported `-M8` at depth 5 (4,050 nodes) on
+`M10 C8 H8 G8 E9 Pass`. At 10M visits, MCTS gave M10 prior 1 and all 10M visits.
+After C8, 66 of 68 kept replies were refuted. Following H8 G8 reached the first
+incomplete set of replies on this line. All 211 moves were available. White won after
+every visited move, including E9 (17,304 visits, terminal bound `[29982,29982]`).
+
+| Visits at root, 32 MiB | Visits after M10 C8 H8 G8 | Replies visited and refuted | Graph bytes |
+|---:|---:|---:|---:|
+| 1M | 19,109 | 83/211 | 46,099 |
+| 10M | 189,909 | 173/211 | 70,744 |
+| 40M | 750,009 | 211/211 | 102,914 |
+| 100M | 1,874,309 | 211/211 | 116,495 |
+
+At 10M the first unvisited reply was F2 (prior 0.00002336). Disabling the policy cut
+(`mcts_edge_policy_mass = 1.0`) still gave −1609. The graph stayed open throughout.
+At 40M, the node after C8 had widened to 213/213 replies, all refuted, and the root
+bound tightened from `[-29982,30001]` to `[-29982,-29982]`. White needed only C8 to
+prove the loss. The alternative G8 was still unresolved.
+
+**VC2.** With the same network and `default_searcher = "alphabeta"`, AB first reported
+`+M13` at depth 20 (507K nodes) on `M10 G8 E9 G7 C7 B6 C9 Pass`. The final pass raises
+VC2 to VC3. The VC3 reference above ends with a pass from VC3 to VC4.
+
+At 3M visits, both MCTS runs had explored both replies to M10. After M10 G8 E9,
+Black needed to refute every White reply. Changing only `INFO MAX_MEMORY` gave these
+snapshots after search.
+
+| Budget | Live nodes | Reclaim passes | White replies refuted / kept / generated | Root result |
+|---|---:|---:|---:|---|
+| 32 MiB | 68,066 | 132 | 185 / 196 / 212 | +698 |
+| 1 GiB | 1,264,839 | 0 | 212 / 212 / 212 | `+M17` |
+
+At 32 MiB, 11 kept replies remained unresolved and 16 were still cut. The graph had
+reopened after reclamation. Disabling reclamation at 32 MiB also left the result
+unproven (+745 at 10M). With 1 GiB the proof preceded the first reclaim and improved
+to `+M15` by 10M. A high win rate alone does not establish a mate bound.
+
+**Decision.** Keep AB for VCN. For this P4 check, allow 40M visits at VC3 and 1 GiB
+at VC2 with 10M visits. These are sufficient settings in these single-thread runs,
+not minimum requirements. Neither line showed a bound propagation defect. Changing
+selection or memory defaults for one position would affect other searches without
+evidence of a wider benefit. No engine change or follow-up recommended.
+
+Protocol inputs, logs and snapshots are under `build/search15/` locally. The recheck
+changed only this document. No bench or golden comparison was needed.

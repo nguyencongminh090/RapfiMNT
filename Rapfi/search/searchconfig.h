@@ -18,7 +18,29 @@
 
 #pragma once
 
+#ifdef AB_TUNING
+    #include "../core/types.h"
+#endif
+
 namespace Search {
+
+#ifdef AB_TUNING
+/// Live values of the alpha-beta parameters that a tuning build exposes for one rule. The config
+/// holds integers (hundredths for the two depths); search/ab/tuning.cpp converts them once.
+struct ABTuning
+{
+    float policyReductionScale;
+    float policyReductionBias;
+    int   policyPruneBias;
+    int   policyPruneScale;
+};
+/// Startup values, checked at compile time against the tables in search/ab/parameter.h.
+inline constexpr ABTuning ABTuningDefaults[RULE_NB] = {
+    {3.60f, 2.53f, 372, 48},
+    {1.76f, 2.64f, 363, 63},
+    {3.15f, 3.39f, 377, 62},
+};
+#endif
 
 /// SearchConfig groups every search knob read from the "[search]" TOML table
 /// (AB knobs first, then MCTS knobs - one struct, mirroring the single table).
@@ -31,8 +53,19 @@ struct SearchConfig
 {
     // Parameters for alpha-beta search
 
+    /// PERF-17 experiment for explicitly capped Mix9SVQ searches.
+    bool budgetedPolicyCache = false;
+    /// SEARCH-26 experiment, shallow Standard NonPV nodes only.
+    bool compactCandidates = false;
     /// Whether to enable aspiration window.
     bool aspirationWindow = true;
+    /// Credit TT threats and give decisive ordinary cutoffs an extra ply of history.
+    bool ttAttackHistory   = false;
+    bool strongCutoffBonus = false;
+#ifdef AB_TUNING
+    /// Set per rule by "[search.ab_tuning.<rule>]". Does not exist in a normal build.
+    ABTuning abTuning[RULE_NB] = {ABTuningDefaults[0], ABTuningDefaults[1], ABTuningDefaults[2]};
+#endif
     /// Whether to filter redundant symmetry moves at root.
     bool filterSymmetryRootMoves = true;
     /// Number of iterations after we found a mate.
@@ -91,6 +124,15 @@ struct SearchConfig
 /// TimeConfig groups the time-management knobs from "[search.timectl]".
 struct TimeConfig
 {
+    bool chargeSetup = false;  ///< Include command receipt through dispatch in timed AB play.
+    /// SEARCH-25 experiments are opt-in pending paired strength evidence.
+    bool onePassBlock  = false;
+    bool incrementPlan = false;
+    bool halfPly       = false;  // Requires incrementPlan and a positive increment.
+    /// SEARCH-28: let the three switches above work with more than one search thread (Standard
+    /// 15x15 only). It enables none of them by itself.
+    bool multiThreadClock = false;
+    bool openingClock = false;  ///< SEARCH-30: spend more of a Standard game clock early.
     /// Time reserved for delay in communication between engine and GUI.
     int turnTimeReserved = 30;
     /// Number of moves spared for the rest of game

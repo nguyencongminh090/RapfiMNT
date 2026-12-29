@@ -1,0 +1,21 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -19,2 +19,3 @@
+ #include "mix9svqnnue.h"
++#include "../work.h"
+
+@@ -939,2 +940,5 @@
+     const auto &plan   = plans[center];
++    ++Perf11::local.moves;
++    for (int g = 0; g < 9; ++g)
++        ++Perf11::local.lengths[plan.end[g] - (g ? plan.end[g - 1] : 0)];
+     assert(next.inner + 1 + plan.count <= MaxInnerChanges[boardSize]);
+@@ -1169,2 +1173,4 @@
+
++    ++Perf11::local.values;
++    Perf11::local.hits += 9;
+     const bool sameBucket = cachedGroupBucket == &bucket;
+@@ -1179,2 +1185,3 @@
++        --Perf11::local.hits;
+     };
+     evaluateGroup(0, 0, bucket.value_corner);

@@ -18,8 +18,11 @@
 
 #pragma once
 
+#include "../game/bitboard.h"
 #include "../game/movegen.h"
 #include "history.h"
+
+#include <memory>
 
 #ifdef POLICY_TRAINING
     #include "../tuning/policytrace.h"
@@ -30,6 +33,36 @@ class Evaluator;
 }
 
 namespace Search {
+
+// PERF-13 (2026-12-28), adapted from Rapfi 25c99b8. Per-worker storage for one root.
+struct MainPolicyCache
+{
+    // Up to 13 MiB of entries across all workers. A capped search can further restrict this.
+    static constexpr size_t Capacity = 16384;
+    static constexpr int    MaxMoves = 256;
+
+    struct Entry
+    {
+        HashKey  key;
+        uint16_t count = 0;
+        Color    side;
+        uint64_t rows[MAX_BOARD_SIZE];
+        Bitboard candidates;
+        Score    scores[MaxMoves];
+    };
+
+    std::unique_ptr<Entry[]> entries;
+    size_t                   mask = 0;
+#ifdef RAPFI_TESTS
+    size_t probes = 0, hits = 0;
+#endif
+
+    static size_t workerSlots(size_t workers, size_t totalEntries);
+    void
+    allocate(size_t workers, size_t totalEntries = Capacity, Entry *(*reserve)(size_t) = nullptr);
+    const Score *lookup(const Board &board, const Bitboard &candidates);
+    void store(const Board &board, const Bitboard &candidates, const ScoredMove *moves, int length);
+};
 
 /// MovePicker class is used to pick one legal move at a time from the current
 /// position. In order to improve the efficiency of the alpha beta algorithm,
@@ -56,6 +89,9 @@ public:
     /// Gets the next move in the sorted move list.
     [[nodiscard]] Pos operator()();
 
+    /// On exhaustion with no usable non-loss, try the complement exactly once.
+    bool expandCandidates(Value bestValue);
+
     /// Whether evaluator-policy search heuristics may use this picker's scores.
     /// Only a score from the policy evaluator enables these heuristics.
     bool hasPolicyScore() const { return hasPolicy; }
@@ -78,6 +114,7 @@ public:
 
 private:
     enum PickType { Next, Best };
+    enum class Candidates : uint8_t { Full, Compact, Omitted };
     enum ScoreType {
         CLASSICAL_ONLY = 0,
         POLICY         = 0b001,
@@ -117,6 +154,7 @@ private:
     bool               generatePassMove;  ///< VCN defender: offer Pos::PASS before board moves
     bool               fullBoardVCF;      ///< VCN VC4 attacker: QVCF fours from the whole board
     bool               vcnAttackOrder;    ///< VCN attacker: threat-strength ordering in MAIN
+    Candidates         candidatesMode = Candidates::Full;
     bool               useSmallPolicy = false;
     bool               hasPolicy;
     bool               useNormalizedPolicy;
@@ -124,7 +162,8 @@ private:
     // default temperature 1.0. Keep the plumbing; wiring it is a pending (SPRT-gated) fix.
     float             normalizedPolicyTemp;
     const ScoredMove *lastMove    = nullptr;
-    ScoredMove       *firstPicked = nullptr;
+    MainPolicyCache  *policyCache = nullptr;
+    uint8_t           mainPicked;
     ScoredMove       *curMove, *endMove;
     ScoredMove  moves[MAX_MOVES];
 #ifdef POLICY_TRAINING
@@ -154,6 +193,8 @@ struct MovePicker::ExtraArgs<MovePicker::MAIN>
     /// Order moves by the strength of their own threat first (VCN attacker): fours, then threes,
     /// then twos, then the rest. Only reorders; the move set is unchanged.
     bool vcnAttackOrder = false;
+    MainPolicyCache *policyCache = nullptr;
+    bool             compactCandidates = false;
 };
 
 template <>

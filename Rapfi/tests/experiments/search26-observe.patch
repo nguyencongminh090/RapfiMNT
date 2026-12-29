@@ -1,0 +1,91 @@
+--- a/search/ab/search.cpp
++++ b/search/ab/search.cpp
+@@ -40,6 +40,7 @@
+ #include "parameter.h"
+ #include "searcher.h"
+ #include "searchstack.h"
++#include "../../scripts/search26/observe.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -638,7 +639,7 @@
+ 
+ bool Search::AB::useCompactCandidates(const Board &board, bool pv, Depth depth, Pos skipMove)
+ {
+-    if (pv || depth <= 0 || depth > 2 || skipMove || board.ply() > 80 || board.passMoveCount())
++    if (pv || depth <= 0 || depth > 2 || skipMove || board.passMoveCount())
+         return false;
+     const Color oppo = ~board.sideToMove();
+     return !board.p4Count(oppo, A_FIVE) && !board.p4Count(oppo, B_FLEX4)
+@@ -1890,8 +1891,13 @@
+                       vcnIsAttacker,  // threat-strength ordering for the VCN attacker
+                       searchData->policyCache.entries ? &searchData->policyCache : nullptr,
+                       Rule == STANDARD && !PvNode && searchData->compactSearch
++                          && std::getenv("SEARCH26_ACTIVE") && board.ply() <= 80
+                           && useCompactCandidates(board, PvNode, depth, skipMove),
+                   });
++
++    std::optional<CandidateTrace> sample;
++    if (searchData->compactSearch && useCompactCandidates(board, PvNode, depth, skipMove))
++        sample.emplace(board, ss->ply, depth, ttMove);
+ 
+     // Step 11. Loop through all legal moves until no moves remain
+     // or a beta cutoff occurs.
+@@ -1906,7 +1912,9 @@
+                                           improvement > 0))
+             break;
+ #endif
++        observing = sample ? &*sample : nullptr;
+         Pos move = mp();
++        observing = nullptr;
+         // Both pruning guards require a non-losing result. While all
+         // replies lose, exhaust the original set before publishing a loss.
+         if (!move && Rule == STANDARD && !PvNode && searchData->compactSearch
+@@ -2313,6 +2321,9 @@
+             thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart);
+ #endif
+ 
++        if (sample)
++            sample->result(move, value, alpha, beta);
++
+         // Update best value, best move and PV.
+         if (value > bestValue) {
+             bestValue = value;
+@@ -2368,6 +2379,9 @@
+         // Record good moves that improved alpha bound for move heuristic.
+         histTracker.addSearchedMove(move, bestMove);
+     }
++
++    if (sample)
++        sample->finish();
+ 
+     // Set singularRoot flag to true if we have only one singular move
+     if (RootNode && nonMatedCount == 1 && (moveCount > 1 || thisThread->rootMoves.size() == 1))
+--- a/search/movepick.cpp
++++ b/search/movepick.cpp
+@@ -26,6 +26,7 @@
+ #include "compact.h"
+ #include "movesort.h"
+ #include "searchthread.h"
++#include "../scripts/search26/observe.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -957,6 +958,8 @@
+         hasPolicy = true;
+         if (policyCache) {
+             if (auto *scores = policyCache->lookup(board, candidates)) {
++                if (observing)
++                    observing->hit = true;
+                 // Expand only the stored scores, including a short final batch.
+                 return generateMainBatches(
+                     board,
+@@ -1135,6 +1138,8 @@
+                 board.thisThread() ? board.thisThread()->evaluator.get() : nullptr;
+             // Keep generation order intact so a second inspection can reproduce the entire tail.
+             curMove = evaluator ? generateEvaluatorMain(evaluator) : generateClassicalMain();
++            if (observing)
++                observing->generated(moves, endMove);
+             if (endMove - moves <= 1
+                 || (size_t(endMove - moves) <= InsertionSortLimit && curMove->score < 0)) {
+                 // A short all-negative list stays in generation order.

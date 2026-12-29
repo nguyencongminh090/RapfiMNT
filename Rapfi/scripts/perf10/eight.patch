@@ -1,0 +1,6 @@
+--- a/search/movepick.cpp
++++ b/search/movepick.cpp
+@@ -1060,2 +1060,3 @@
+         }
++        ++Perf10::current().list[domain].sorts;
+         fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});

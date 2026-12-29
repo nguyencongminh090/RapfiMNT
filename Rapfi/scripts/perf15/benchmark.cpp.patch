@@ -1,0 +1,61 @@
+--- a/command/benchmark.cpp
++++ b/command/benchmark.cpp
+@@ -29,6 +29,6 @@
+ #include "command.h"
+
+-#ifdef PERF11_WORK
+-#include "../work.h"
++#ifdef RAPFI_TESTS
++#include "../rows.h"
+ #else
+ #include "../window.h"
+@@ -177,7 +177,7 @@
+     Hash::XXHasher hasher(TTSizeMB);
+     int index = 0;
+-#ifdef PERF11_WORK
+-    Perf11::Counts *counts;
+-    Search::Engine.main()->runTask([&](auto &) { counts = &Perf11::local; });
++#ifdef RAPFI_TESTS
++    Perf15::Counts *counts;
++    Search::Engine.main()->runTask([&](auto &) { counts = &Perf15::local; });
+ #else
+     int tid;
+@@ -185,5 +185,5 @@
+ #endif
+     Search::Engine.waitForIdle();
+-#ifndef PERF11_WORK
++#ifndef RAPFI_TESTS
+     Perf10::Group worker(tid, false);
+ #endif
+@@ -202,5 +202,5 @@
+         Search::Engine.clear(true);
+
+-#ifdef PERF11_WORK
++#ifdef RAPFI_TESTS
+         *counts = {};
+ #else
+@@ -213,5 +213,5 @@
+         Search::Engine.waitForIdle();
+         Time endTime = now();
+-#ifndef PERF11_WORK
++#ifndef RAPFI_TESTS
+         const auto end = Perf10::timestamp();
+         const auto pmu = Perf10::delta(before, worker.read());
+@@ -227,8 +227,13 @@
+                   << ' ' << benchEntry.positionString << ' ' << nodes << ' ' << int(root.value)
+                   << ' ' << root.pv[0].x() << ' ' << root.pv[0].y();
+-#ifdef PERF11_WORK
+-        std::cout << " work " << counts->moves << ' ' << counts->values << ' ' << counts->hits;
+-        for (int i = 0; i < 65; ++i)
+-            std::cout << (i ? ',' : ' ') << counts->lengths[i];
++#ifdef RAPFI_TESTS
++        std::cout << " rows";
++        for (const auto &side : counts->side) {
++            std::cout << ' ' << side.moves << ' ' << side.points;
++            for (int d = 1; d <= 5; ++d) {
++                const auto &b = side.distance[d];
++                std::cout << ' ' << b.equal << ' ' << b.changed << ' ' << b.skipped;
++            }
++        }
+ #else
+         std::cout << " core " << tid << ' ' << begin << ' ' << end << ' ' << pmu.cycles

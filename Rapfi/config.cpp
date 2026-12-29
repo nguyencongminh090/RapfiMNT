@@ -27,6 +27,9 @@
 #include "eval/evalconfig.h"
 #include "eval/scoretables.h"
 #include "game/pattern.h"
+#ifdef AB_TUNING
+    #include "search/ab/tuning.h"
+#endif
 #include "search/hashtable.h"
 #include "search/searchconfig.h"
 #include "search/searcher.h"
@@ -211,7 +214,10 @@ void readValueModel(const cpptoml::table &t, SetterType setter);
 /// @param configStream A input stream that contains a config file.
 /// @param attachDatabase Whether to attach the configured default database.
 /// @return Returns true if loading succeeded, otherwise returns false.
-bool Config::loadConfig(std::istream &configStream, bool attachDatabase)
+bool Config::loadConfig(std::istream          &configStream,
+                        bool                   attachDatabase,
+                        Search::SearchOptions *options,
+                        int                    boardSize)
 {
     if (!configStream || configStream.peek() == std::istream::traits_type::eof()) {
         ERRORL("Failed to load config: config stream is unreadable or empty");
@@ -225,6 +231,9 @@ bool Config::loadConfig(std::istream &configStream, bool attachDatabase)
     Search::Engine.waitForIdle();
 
     PendingConfig pending;
+    // Each config must opt in explicitly, including after a network change.
+    pending.search.budgetedPolicyCache = false;
+    pending.search.compactCandidates   = false;
 
     try {
         auto c = cpptoml::parser(configStream).parse();
@@ -251,6 +260,13 @@ bool Config::loadConfig(std::istream &configStream, bool attachDatabase)
         return false;
     }
 
+    if (pending.evaluatorName != "mix9svq")
+        pending.search.budgetedPolicyCache = false;
+    // Avoid a temporary default TT and losing warm entries on every move.
+    const bool replan =
+        options && options->maxMemoryBytes
+        && (Search::SearchCfg.budgetedPolicyCache || pending.search.budgetedPolicyCache);
+
     // Commit: publish the parsed structs, then apply the engine effects.
     GeneralCfg                           = pending.general;
     Search::SearchCfg                    = pending.search;
@@ -260,12 +276,11 @@ bool Config::loadConfig(std::istream &configStream, bool attachDatabase)
     Evaluation::refreshClassicalMarginTables();
     Evaluation::installClassicalValueReadouts(pending.valueReadouts);
 
-    // The searcher switch precedes the TT resize: setupSearcher carries the
-    // old searcher's memory limit onto the new one, and the resize then
-    // overrides it - the same end state the old resize-then-switch produced.
+    // Normally the new searcher inherits the old limit before applying a
+    // configured default. A capped replan below supersedes both sizes.
     if (pending.searcherName)
-        Search::Engine.setupSearcher(::Search::createSearcher(*pending.searcherName));
-    if (pending.applyTTSize)
+        Search::Engine.setupSearcher(::Search::createSearcher(*pending.searcherName), !replan);
+    if (pending.applyTTSize && !replan)
         Search::Engine.searcher()->setMemoryLimit(GeneralCfg.defaultTTSizeKB);
     // Detach (and thereby flush) any previous database before creating the
     // new storage: the backend reads its files on construction, and dirty
@@ -275,6 +290,8 @@ bool Config::loadConfig(std::istream &configStream, bool attachDatabase)
     if (attachDatabase && pending.attachDatabase)
         Search::Engine.setupDatabase(Database::createDBStorage(Database::DatabaseCfg));
     Search::Engine.setupEvaluator(std::move(pending.evaluatorMaker));
+    if (replan)
+        Command::setSearcherMemoryLimit(*options, boardSize);
     if (!pending.evaluatorName.empty())
         MESSAGEL("Evaluator set to " << pending.evaluatorName << ".");
 
@@ -405,6 +422,29 @@ void Config::readGeneral(const cpptoml::table &t, PendingConfig &pending)
     pending.applyTTSize = cfg.defaultTTSizeKB > 0;
 }
 
+#ifdef AB_TUNING
+/// Read "[search.ab_tuning.<rule>]". Every key must be known and hold an integer: a dropped key
+/// would make the two sides of a tuning match equal without any sign of it.
+static void readABTuning(const cpptoml::table &search, Search::SearchConfig &cfg)
+{
+    auto rules = search.get_table("ab_tuning");
+    if (!rules)
+        throw std::runtime_error("search.ab_tuning must be a table");
+    for (const auto &[ruleName, values] : *rules) {
+        const Rule rule = Search::AB::tuningRule(ruleName);
+        if (!values->is_table())
+            throw std::runtime_error("search.ab_tuning." + ruleName + " must be a table");
+        for (const auto &[name, value] : *values->as_table()) {
+            auto integer = value->as<int64_t>();
+            if (!integer)
+                throw std::runtime_error("search.ab_tuning." + ruleName + "." + name
+                                         + " must be an integer");
+            Search::AB::setTuningValue(cfg, rule, name, integer->get());
+        }
+    }
+}
+#endif
+
 /// Read search table of the config.
 void Config::readSearch(const cpptoml::table &t, PendingConfig &pending)
 {
@@ -415,7 +455,23 @@ void Config::readSearch(const cpptoml::table &t, PendingConfig &pending)
     auto &timeCfg = pending.time;
 
     // Parameters for alpha-beta search
-    cfg.aspirationWindow = t.get_as<bool>("aspiration_window").value_or(cfg.aspirationWindow);
+    if (t.contains("compact_candidates")) {
+        auto compact = t.get_as<bool>("compact_candidates");
+        if (!compact)
+            throw std::runtime_error("[search] compact_candidates must be boolean");
+        cfg.compactCandidates = *compact;
+    }
+    cfg.budgetedPolicyCache = t.get_as<bool>("budgeted_policy_cache").value_or(false);
+    cfg.aspirationWindow    = t.get_as<bool>("aspiration_window").value_or(cfg.aspirationWindow);
+    cfg.ttAttackHistory     = t.get_as<bool>("tt_attack_history").value_or(cfg.ttAttackHistory);
+    cfg.strongCutoffBonus   = t.get_as<bool>("strong_cutoff_bonus").value_or(cfg.strongCutoffBonus);
+    if (t.contains("ab_tuning")) {
+#ifdef AB_TUNING
+        readABTuning(t, cfg);
+#else
+        throw std::runtime_error("[search.ab_tuning] needs a build with AB_TUNING=ON");
+#endif
+    }
     cfg.filterSymmetryRootMoves =
         t.get_as<bool>("filter_symmetry_root_moves").value_or(cfg.filterSymmetryRootMoves);
     cfg.numIterationAfterMate =
@@ -463,6 +519,12 @@ void Config::readSearch(const cpptoml::table &t, PendingConfig &pending)
 
     // Read time management options
     if (auto tm = t.get_table("timectl")) {
+        timeCfg.chargeSetup   = tm->get_as<bool>("charge_setup").value_or(false);
+        timeCfg.onePassBlock  = tm->get_as<bool>("one_pass_block").value_or(false);
+        timeCfg.incrementPlan = tm->get_as<bool>("increment_plan").value_or(false);
+        timeCfg.halfPly       = tm->get_as<bool>("half_ply").value_or(false);
+        timeCfg.multiThreadClock = tm->get_as<bool>("multi_thread_clock").value_or(false);
+        timeCfg.openingClock = tm->get_as<bool>("opening_clock").value_or(false);
         timeCfg.turnTimeReserved =
             tm->get_as<int>("turn_time_reserved").value_or(timeCfg.turnTimeReserved);
         timeCfg.matchSpace = tm->get_as<double>("match_space").value_or(timeCfg.matchSpace);

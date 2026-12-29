@@ -24,6 +24,10 @@
 #include <string>
 #include <vector>
 
+namespace Search {
+struct SearchOptions;
+}
+
 namespace Command {
 
 namespace CommandLine {
@@ -53,7 +57,12 @@ extern bool allowInternalConfig;
 ///    try to load from the internal config string. Internal config is stored in
 ///    the executable when the program is built with it.
 /// @param attachDatabase Whether to attach the configured default database.
-bool loadConfig(bool attachDatabase = true);
+bool loadConfig(bool                   attachDatabase = true,
+                Search::SearchOptions *options        = nullptr,
+                int                    boardSize      = 15);
+
+/// Apply an explicit protocol memory request on the idle controller.
+void setSearcherMemoryLimit(Search::SearchOptions &options, int boardSize);
 
 /// getModelFullPath() trys to resolve the correct path for the model file.
 /// Model file is determined by this order:
@@ -83,7 +92,7 @@ struct BenchPosition
 const std::vector<BenchPosition> &benchPositions();
 
 void gomocupLoop();
-void benchmark();
+void benchmark(const Search::SearchOptions *protocol = nullptr);
 void opengen(int argc, char *argv[]);
 int tuning(int argc, char *argv[]);
 void selfplay(int argc, char *argv[]);

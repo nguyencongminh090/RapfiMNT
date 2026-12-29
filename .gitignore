@@ -60,3 +60,9 @@ _deps
 
 # Claude Code local
 .claude/
+
+# Python tooling
+__pycache__/
+
+# Local visualization pages
+Rapfi/docs/visualization/

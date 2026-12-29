@@ -22,6 +22,8 @@
 #include "../core/iohelper.h"
 #include "../eval/scoretables.h"
 #include "../game/board.h"
+#include "ab/winningpv.h"
+#include "hashtable.h"
 #include "searchconfig.h"
 #include "searchthread.h"
 #include "timecontrol.h"
@@ -240,12 +242,20 @@ void SearchPrinter::printSearchEnds(SearchThread      &th,
 
         // Outputs full PV if not shown before
         if (Config::GeneralCfg.messageMode == MsgMode::BRIEF || &bestThread != &th) {
-            // Select a longer PV for final output
-            if (bestThread.rootMoves[0].pv.size() <= 2
-                && bestThread.rootMoves[0].previousPv.size() > 2)
-                MESSAGEL("Bestline " << MovesText {bestThread.rootMoves[0].previousPv});
+            const auto &move = bestThread.rootMoves.front();
+            const auto &opts = th.options();
+            const bool usePrevious = !move.pv.empty() && move.pv.size() <= 2
+                                     && move.previousPv.size() > 2
+                                     && move.previousPv.front() == move.pv.front();
+            const auto &line = usePrevious ? move.previousPv : move.pv;
+            if (opts.balanceMode == SearchOptions::BALANCE_NONE && !opts.vcnMode.enabled()
+                && move.value > VALUE_MATE_FROM_DATABASE && move.value < VALUE_MATE) {
+                auto display = line;
+                AB::completeWinningPv(*bestThread.board, opts.rule, move.value, TT, display);
+                MESSAGEL("Bestline " << MovesText {display});
+            }
             else
-                MESSAGEL("Bestline " << MovesText {bestThread.rootMoves[0].pv});
+                MESSAGEL("Bestline " << MovesText {line});
         }
     }
 }

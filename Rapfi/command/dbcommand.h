@@ -45,6 +45,12 @@ std::filesystem::path readPathFromInput(std::istream &in = std::cin);
 /// Call only before applying another pass, to reject consecutive passes.
 bool checkLastMoveIsNotPass(Board &board);
 
+/// Reads 'x,y' and leaves whatever follows in the stream. Checks the syntax only.
+bool readCoord(std::istream &is, int &x, int &y);
+
+/// Drops the rest of a position block, up to and including DONE.
+void skipPosition(std::istream &in);
+
 /// Parses one coordinate, allowing an empty cell or a non-consecutive pass.
 /// Shared by TURN/BOARD in gomocup.cpp and the database position handlers.
 std::optional<Pos> parseLegalCoord(std::istream &is, Board &board);

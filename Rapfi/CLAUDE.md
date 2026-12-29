@@ -28,7 +28,7 @@ Code, identifiers, commit messages and docs stay in English; only the conversati
   A new test file must be added to `TEST_DRIVER_SOURCES`.
 - `FORCE_ASSERTION=ON` keeps asserts in the engine for debug runs; not for benchmarking.
 - Regression: `scripts/engine_bench.py verify <base-bin> <new-bin>` must report `identical`: built-in
-  `BENCH` **`13847260 / faff749a`**, network `BENCH` **`3640842 / d0c6a886`**, and the MCTS goldens
+  `BENCH` **`13849671 / b3f429d2`**, network `BENCH` **`3678521 / 6c2f3346`**, and the MCTS goldens
   (**`BENCH` runs alpha-beta only**). If the change is meant to move one, record why and the new value.
   VCN scripts: `tests/vcn_{measure,selfplay,sweep}.sh`.
 - Before any benchmark, golden comparison or self-play, read

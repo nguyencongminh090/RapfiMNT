@@ -178,6 +178,201 @@ void generateRootMoves_whitelistOrderPreserved_matchesInputOrder()
     assert(heads == opts.rootMovesWhitelist);
 }
 
+SearchOptions renjuOptions()
+{
+    SearchOptions opts;
+    opts.rule                = {RENJU, GameRule::FREEOPEN};
+    opts.disableOpeningQuery = true;
+    opts.infoMode            = SearchOptions::INFO_DETAIL;
+    opts.maxDepth            = 1;
+    return opts;
+}
+
+std::unique_ptr<Board> lostRenjuRoot()
+{
+    return makeBoard(RENJU,
+                     {{0, 1},
+                      {1, 0},
+                      {0, 2},
+                      {2, 0},
+                      {0, 3},
+                      {3, 0},
+                      {1, 1},
+                      {4, 0},
+                      {2, 2},
+                      {12, 12},
+                      {3, 3},
+                      {13, 1},
+                      {5, 0},
+                      {9, 13}});
+}
+
+Pos trivialReply(const Board &board, const SearchOptions &opts)
+{
+    ScopedCoutCapture output;
+    Search::Engine.clear(true);
+    Search::Engine.startThinking(board, opts);
+    Search::Engine.waitForIdle();
+
+    assert(Search::Engine.main()->rootMoves.empty());
+    assert(output.str().find("INFO EVAL -M0\n") != std::string::npos);
+    return Search::Engine.ctx.bestMove;
+}
+
+void tryTrivialBestmove_renjuOnlyBlockIsFoul_playsLegalSquare()
+{
+    auto board = lostRenjuRoot();
+
+    Pos reply = trivialReply(*board, renjuOptions());
+
+    assert(board->p4Count(WHITE, A_FIVE) == 1 && board->pattern4({0, 0}, WHITE) == A_FIVE);
+    assert(board->checkForbiddenPoint({0, 0}));
+    assert(reply == Pos(6, 0) && !board->checkForbiddenPoint(reply));
+}
+
+void tryTrivialBestmove_everySquareIsFoul_playsFirstEmpty()
+{
+    // The only gap in the first row makes seven. The other rows each have three Black stones.
+    Board board(7);
+    board.newGame<RENJU>();
+    std::vector<Pos> black, white;
+    FOR_EVERY_POSITION(&board, p)
+    {
+        if (p == Pos(3, 0))
+            continue;
+        bool isBlack = p.y() == 0 || (p.x() + 2 * p.y()) % 7 < 3;
+        (isBlack ? black : white).push_back(p);
+    }
+    for (size_t i = 0; i < black.size(); ++i) {
+        board.move<RENJU>(black[i]);
+        board.move<RENJU>(white[i]);
+    }
+
+    Pos reply = trivialReply(board, renjuOptions());
+
+    assert(board.checkForbiddenPoint({3, 0}));
+    assert(reply == Pos(3, 0));
+}
+
+void tryTrivialBestmove_legalSquaresBlocked_playsLegalSquare()
+{
+    auto board = lostRenjuRoot();
+    auto opts  = renjuOptions();
+    FOR_EVERY_EMPTY_POS(board, p)
+    {
+        opts.blockMoves.push_back(p);
+    }
+
+    Pos reply = trivialReply(*board, opts);
+
+    assert(reply == Pos(6, 0) && !board->checkForbiddenPoint(reply));
+}
+
+void tryTrivialBestmove_firstLegalBlocked_prefersUnblocked()
+{
+    auto board = makeBoard(RENJU, {{7, 7}, {8, 8}});
+    auto opts  = renjuOptions();
+    FOR_EVERY_CAND_POS(board, p)
+    {
+        opts.blockMoves.push_back(p);
+    }
+    opts.blockMoves.emplace_back(0, 0);
+
+    Pos reply = trivialReply(*board, opts);
+
+    assert(reply == Pos(1, 0) && !contains(opts.blockMoves, reply));
+}
+
+void generateRootMoves_allBlockedRenjuBlack_skipsFouls()
+{
+    auto board = lostRenjuRoot();
+    auto opts  = renjuOptions();
+    // Only the forbidden point is still available after filtering the blocked candidates.
+    FOR_EVERY_EMPTY_POS(board, p)
+    {
+        if (p != Pos(0, 0))
+            opts.blockMoves.push_back(p);
+    }
+
+    auto heads = generatedRootPvHeads(*board, opts);
+
+    assert(board->checkForbiddenPoint({0, 0}));
+    assert(heads.empty());
+}
+
+void generateRootMoves_internalWhitelist_preservesOrder()
+{
+    auto board              = lostRenjuRoot();
+    auto opts               = renjuOptions();
+    opts.rootMovesWhitelist = {{8, 8}, {0, 0}, {6, 0}};
+    opts.blockMoves         = {{6, 0}};
+
+    auto heads = generatedRootPvHeads(*board, opts);
+
+    assert(heads == opts.rootMovesWhitelist);
+}
+
+void generateRootMoves_provisionalFoulLegal_keepsIt()
+{
+    // (4,7) is a double four, so the horizontal three at (7,7) is not real.
+    // Block White's only winning point to force the candidate fallback.
+    auto board      = makeBoard(RENJU,
+                                {{5, 7},
+                                 {0, 0},
+                                 {6, 7},
+                                 {0, 2},
+                                 {7, 5},
+                                 {0, 4},
+                                 {7, 6},
+                                 {2, 12},
+                                 {4, 4},
+                                 {14, 14},
+                                 {4, 5},
+                                 {14, 12},
+                                 {4, 6},
+                                 {9, 7},
+                                 {11, 1},
+                                 {14, 11},
+                                 {10, 3},
+                                 {14, 13}});
+    auto opts       = renjuOptions();
+    opts.blockMoves = {{14, 10}};
+
+    auto heads = generatedRootPvHeads(*board, opts);
+
+    assert(board->pattern4({14, 10}, WHITE) == A_FIVE);
+    assert(board->pattern4({7, 7}, BLACK) == FORBID && !board->checkForbiddenPoint({7, 7}));
+    assert(contains(heads, {7, 7}));
+}
+
+void generateRootMoves_renjuWhite_keepsBlackFoul()
+{
+    // White must block the four at the edge. With that move blocked, (7,7) is legal for White.
+    auto board      = makeBoard(RENJU,
+                                {{5, 7},
+                                 {1, 1},
+                                 {6, 7},
+                                 {2, 3},
+                                 {7, 5},
+                                 {3, 1},
+                                 {7, 6},
+                                 {1, 5},
+                                 {0, 14},
+                                 {10, 9},
+                                 {1, 14},
+                                 {12, 11},
+                                 {2, 14},
+                                 {9, 12},
+                                 {3, 14}});
+    auto opts       = renjuOptions();
+    opts.blockMoves = {{4, 14}};
+
+    auto heads = generatedRootPvHeads(*board, opts);
+
+    assert(board->sideToMove() == WHITE && board->checkForbiddenPoint({7, 7}));
+    assert(contains(heads, {7, 7}));
+}
+
 }  // namespace
 
 void runGenerateRootMovesTests()
@@ -188,4 +383,12 @@ void runGenerateRootMovesTests()
     RUN_TEST(generateRootMoves_whitelistWithSymmetricEntries_keepsAll);
     RUN_TEST(generateRootMoves_whitelistContainsBlockedMove_stillIncludesIt);
     RUN_TEST(generateRootMoves_whitelistOrderPreserved_matchesInputOrder);
+    RUN_TEST(tryTrivialBestmove_renjuOnlyBlockIsFoul_playsLegalSquare);
+    RUN_TEST(tryTrivialBestmove_everySquareIsFoul_playsFirstEmpty);
+    RUN_TEST(tryTrivialBestmove_legalSquaresBlocked_playsLegalSquare);
+    RUN_TEST(tryTrivialBestmove_firstLegalBlocked_prefersUnblocked);
+    RUN_TEST(generateRootMoves_allBlockedRenjuBlack_skipsFouls);
+    RUN_TEST(generateRootMoves_internalWhitelist_preservesOrder);
+    RUN_TEST(generateRootMoves_provisionalFoulLegal_keepsIt);
+    RUN_TEST(generateRootMoves_renjuWhite_keepsBlackFoul);
 }

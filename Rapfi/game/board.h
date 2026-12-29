@@ -188,6 +188,9 @@ public:
     // ------------------------------------------------------------------------
     // pos-specific info queries
 
+    // PERF-13 (2026-12-28), adapted from Rapfi 25c99b8. Skip the padded rows.
+    const uint64_t *horizontalRows() const { return bitKey0 + BOARD_BOUNDARY; }
+
     /// Get color of the piece at pos, decoded from the horizontal bitkey.
     /// Codes: 00 wall, 01 white, 10 black, 11 empty; `code ^ ((~code & 1) << 1)` maps them
     /// onto the Color enum exactly (00->WALL, 01->WHITE, 10->BLACK, 11->EMPTY).
@@ -227,6 +230,17 @@ public:
         std::array<uint8_t, N> pairs;
         std::memcpy(pairs.data(), pattern4x2 + first, N);
         return pairs;
+    }
+
+    /// The four directional patterns of N consecutive cells in packed Pos order.
+    template <size_t N>
+    auto patternRows(Pos first) const
+    {
+        assert(first >= 0 && size_t(first) + N <= FULL_BOARD_CELL_COUNT);
+        std::array<std::array<Pattern2x, 4>, N> rows;
+        static_assert(sizeof(rows) == N * sizeof(pattern2xs[0]));
+        std::memcpy(rows.data(), pattern2xs + first, sizeof(rows));
+        return rows;
     }
 
     /// Line-level pattern of one side at pos in direction dir.
@@ -298,6 +312,9 @@ public:
     /// so a pass never reaches isEmpty()/get(), which would index out of the cell grid for
     /// Pos::PASS.
     bool isLegal(Pos pos) const { return pos.valid() && (pos == Pos::PASS || isEmpty(pos)); }
+
+    /// True when the board was constructed with FULL_BOARD.
+    bool fullBoardCandidates() const { return candidateRange == nullptr; }
 
     /// Whether `pos` is currently a move candidate (some played stone's range covers it). This is
     /// the raw in-range test (no box / empty filtering), as used by neighbor move generation.

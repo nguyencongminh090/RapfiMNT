@@ -1,0 +1,92 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -27,6 +27,8 @@
+ #include "../game/board.h"
+ #include "simdops.h"
+ #include "weightloader.h"
++
++#include "../work.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -913,6 +915,15 @@
+                const int8_t                                 input[FeatureDim],
+                const StarBlockWeight<ValueDim, FeatureDim> &weights)
+ {
++    static_assert(FeatureDim == 64);
++    auto &work = Perf18::local;
++    ++(work.quadrant ? work.quads : work.groups);
++    auto &zeros = work.quadrant ? work.quadZeros : work.groupZeros;
++    for (int i = 0; i < FeatureDim; i += 4) {
++        uint32_t packet;
++        std::memcpy(&packet, input + i, sizeof(packet));
++        zeros += packet == 0;
++    }
+     starBlockImpl<ValueDim, FeatureDim>(output, input, weights);
+ }
+ 
+@@ -990,6 +1001,7 @@
+ template <class Mapping>
+ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y)
+ {
++    ++Perf18::local.physical;
+     assert(pieceColor == BLACK || pieceColor == WHITE);
+ 
+     using FeatB    = Batch<FeatureDim, int16_t>;
+@@ -1273,6 +1285,7 @@
+ 
+ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
+ {
++    ++Perf18::local.values;
+     const auto &valueSum = valueSumTable[currentVersion];
+     const auto &bucket   = head.buckets[getBucketIndex()];
+ 
+@@ -1332,10 +1345,12 @@
+     }
+ 
+     // quadrant linear layer
++    Perf18::local.quadrant = true;
+     starBlock(layer0 + FeatureDim + 0 * ValueDim, group2[0][0], bucket.value_quad);
+     starBlock(layer0 + FeatureDim + 1 * ValueDim, group2[0][1], bucket.value_quad);
+     starBlock(layer0 + FeatureDim + 2 * ValueDim, group2[1][0], bucket.value_quad);
+     starBlock(layer0 + FeatureDim + 3 * ValueDim, group2[1][1], bucket.value_quad);
++    Perf18::local.quadrant = false;
+ 
+     // linear 1
+     alignas(Alignment) int32_t layer1i32[ValueDim];
+@@ -1375,6 +1390,8 @@
+         policyBuffer,
+         versionOuterIndexTable + currentVersion * outerBoardSize * outerBoardSize,
+         boardSize);
++    ++Perf18::local.policies;
++    Perf18::local.cells += count;
+     if (count == 0)
+         return;
+ 
+--- a/search/movepick.cpp
++++ b/search/movepick.cpp
+@@ -26,6 +26,8 @@
+ #include "../game/board.h"
+ #include "../game/movegen.h"
+ #include "searchthread.h"
++
++#include "../work.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -876,6 +878,7 @@
+ const Score *MainPolicyCache::lookup(const Board &board, const Bitboard &candidates)
+ {
+ #ifdef RAPFI_TESTS
++    Perf18::local.candidates += candidates.count();
+     ++probes;
+ #endif
+     const auto  key = board.zobristKey();
+@@ -887,6 +890,7 @@
+         || std::memcmp(e.candidates.words, candidates.words, sizeof(candidates.words)))
+         return nullptr;
+ #ifdef RAPFI_TESTS
++    Perf18::local.cached += candidates.count();
+     ++hits;
+ #endif
+     return e.scores;

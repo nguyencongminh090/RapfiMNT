@@ -22,6 +22,7 @@
 #include "../core/pos.h"
 #include "../core/types.h"
 #include "../game/board.h"
+#include "../search/ab/searcher.h"
 #include "../search/hashtable.h"
 #include "../search/searchconfig.h"
 #include "../search/searchthread.h"
@@ -102,8 +103,9 @@ void recoverEngineState(EngineState state)
     Search::Engine.searcher()->setMemoryLimit(state.memoryLimitKB);
 }
 
-void Command::benchmark()
+void Command::benchmark(const Search::SearchOptions *protocol)
 {
+    Search::Engine.waitForIdle();
     std::unique_ptr<Board> board;
     EngineState            backupState = saveEngineStateForBenckmark();
 
@@ -142,8 +144,15 @@ void Command::benchmark()
     Search::SearchCfg.numIterationAfterSingularRoot = 0;
     Search::SearchCfg.numIterationAfterMate         = 0;
     Search::Engine.setNumThreads(1);
-    Search::Engine.searcher()->setMemoryLimit(TTSizeMB * 1024);
     Search::SearchOptions options;
+    if (protocol) {
+        options.maxMemoryBytes = protocol->maxMemoryBytes;
+        options.hashLimitKB    = protocol->hashLimitKB;
+    }
+    const bool replan = options.maxMemoryBytes && Search::SearchCfg.budgetedPolicyCache
+                        && dynamic_cast<Search::AB::ABSearcher *>(Search::Engine.searcher());
+    if (!replan)
+        Search::Engine.searcher()->setMemoryLimit(TTSizeMB * 1024);
     options.infoMode            = Search::SearchOptions::INFO_NONE;
     options.disableOpeningQuery = true;
     duration                    = 0;
@@ -162,10 +171,13 @@ void Command::benchmark()
 
         options.rule     = {benchEntry.rule, GameRule::FREEOPEN};
         options.maxDepth = benchEntry.searchDepth;
+        if (replan)
+            setSearcherMemoryLimit(options, benchEntry.boardSize);
         Search::Engine.clear(true);
 
         Time startTime = now();
-        Search::Engine.startThinking(*board, options, true);
+        // Untimed analysis already runs to depth. Train the foreground AB path in PGO.
+        Search::Engine.startThinking(*board, options, false);
         Search::Engine.waitForIdle();
         Time endTime = now();
 

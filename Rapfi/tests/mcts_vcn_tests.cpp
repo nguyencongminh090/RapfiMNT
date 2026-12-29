@@ -76,7 +76,7 @@
 namespace Command::GomocupProtocol {
 extern std::unique_ptr<Board> board;
 extern Search::SearchOptions  options;
-void                          searchVCN();
+void                          searchVCN(std::istream &in);
 }  // namespace Command::GomocupProtocol
 
 namespace GP = Command::GomocupProtocol;
@@ -2182,7 +2182,7 @@ std::string runYxvcnCaptured(int level)
     ScopedCoutCapture cap;
     {
         ScopedCin cin(std::to_string(level));
-        GP::searchVCN();
+        GP::searchVCN(std::cin);
     }
     Search::Engine.waitForIdle();
     return cap.str();

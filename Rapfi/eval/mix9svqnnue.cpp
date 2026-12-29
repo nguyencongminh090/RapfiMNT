@@ -36,6 +36,12 @@
 #include <typeinfo>
 #include <vector>
 
+// Select the AVX2 input shift and its matching bias correction together.
+// Windows already has a specialized signed projection.
+#if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI) && !defined(_WIN32)
+    #define MIX9SVQ_SHIFTED_DOWN
+#endif
+
 namespace Evaluation::mix9svq {
 
 using namespace Evaluation;
@@ -202,6 +208,8 @@ public:
     void evaluatePolicy(const Head &head, PolicyBuffer &policyBuffer);
 
 #ifdef RAPFI_TESTS
+    friend struct ValueStep;
+    int                                       groupMisses = 0;
     void                                      dump(AccumulatorDump &out) const;
     friend std::vector<std::vector<uint16_t>> listTouchedOuterCells(int boardSize);
 #endif
@@ -220,6 +228,21 @@ private:
     int getBucketIndex() { return 0; }
 };
 
+#if defined(USE_VNNI) || defined(MIX9SVQ_SHIFTED_DOWN)
+/// Cancel the input shift before the loader permutes the rows. Unsigned arithmetic
+/// matches the SIMD accumulator even when a shifted bias crosses an int32 limit.
+static void
+foldInputShift(const int8_t *weight, int32_t *bias, int outSize, int inSize, uint32_t shift)
+{
+    for (int r = 0; r < outSize; r++) {
+        uint32_t rowsum = 0;
+        for (int c = 0; c < inSize; c++)
+            rowsum += static_cast<uint32_t>(weight[r * inSize + c]);
+        bias[r] = int32_t(uint32_t(bias[r]) - shift * rowsum);
+    }
+}
+#endif
+
 /// EVAL-01: fold the "+128 input-bias" correction into the value_corner_down bias.
 ///
 /// The VNNI biased affine path (simd::linear<..., InputBiased128=true>) feeds
@@ -234,12 +257,7 @@ private:
 void foldValueCornerDownInputBias(const int8_t *weight, int32_t *bias, int outSize, int inSize)
 {
 #if defined(USE_VNNI)
-    for (int r = 0; r < outSize; r++) {
-        int32_t rowsum = 0;
-        for (int c = 0; c < inSize; c++)
-            rowsum += static_cast<int32_t>(weight[r * inSize + c]);
-        bias[r] -= 128 * rowsum;
-    }
+    foldInputShift(weight, bias, outSize, inSize, 128);
 #else
     (void)weight;
     (void)bias;
@@ -651,19 +669,58 @@ struct MixWeightLoader : WeightLoader<Weight<Mapping>>
             simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up1.weight);
             simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up2.weight);
         }
-        // EVAL-01: fold the VNNI +128 input-bias correction into value_corner_down's
-        // bias BEFORE preprocessLinear scrambles the (still row-major) weight. No-op
-        // on non-VNNI builds. The matching kernel XOR path is gated on the same macro.
+        // Fold the input shift into each row's bias before preprocessLinear permutes it.
+#ifdef MIX9SVQ_SHIFTED_DOWN
+        foldInputShift(b.value_corner_down.weight, b.value_corner_down.bias, OutSize, OutSize, 64);
+#else
         foldValueCornerDownInputBias(b.value_corner_down.weight,
                                      b.value_corner_down.bias,
                                      OutSize,
                                      OutSize);
+#endif
         simd::preprocessLinear<OutSize, OutSize>(b.value_corner_down.weight);
     }
 };
 
 template <class Mapping>
 Evaluation::WeightRegistry<StandardHeaderLoader<MixWeightLoader<Mapping>>> WeightReg;
+
+#ifdef MIX9SVQ_SHIFTED_DOWN
+/// Visit each four-byte packet with an outlier once. Restore +128*w for x >= 64
+/// and -128*w for x < -64. Sixteen packets contribute at most 16*2*128 per int16
+/// lane. Scale by 128 only after widening the sum to int32.
+template <int OutSize>
+NO_INLINE void
+correctShiftedDown(int32_t *output, const int8_t *input, const int8_t *weight, uint64_t mask)
+{
+    using B = Batch<OutSize, int32_t>;
+    typename I16Op::R acc[B::NumBatch];
+    for (int j = 0; j < B::NumBatch; ++j)
+        acc[j] = I16Op::setzero();
+
+    do {
+        const int i = lsb(mask) & ~3;
+        mask &= ~(uint64_t(0xF) << i);
+
+        uint32_t word;
+        std::memcpy(&word, input + i, sizeof(word));
+        // Bits 7 and 6 of each byte are 01 for x >= 64 and 10 for x < -64
+        auto plus  = I32Op::set1(int32_t((word >> 6) & ~(word >> 7) & 0x01010101u));
+        auto minus = I32Op::set1(int32_t((word >> 7) & ~(word >> 6) & 0x01010101u));
+        for (int j = 0; j < B::NumBatch; ++j) {
+            auto weights = I8LS::load(weight + i * OutSize + j * B::RegWidth * 4);
+            auto pairs =
+                I16Op::sub(I8Op::dot2_u7i8(plus, weights), I8Op::dot2_u7i8(minus, weights));
+            acc[j] = I16Op::add(acc[j], pairs);
+        }
+    } while (mask);
+
+    for (int j = 0; j < B::NumBatch; ++j) {
+        auto *out = output + j * B::RegWidth;
+        I32LS::store(out, I32Op::add(I32LS::load(out), I16Op::dot2(acc[j], I16Op::set1(128))));
+    }
+}
+#endif
 
 template <int OutSize, int InSize>
 inline void
@@ -809,6 +866,25 @@ starBlockImpl(int8_t                                  output[OutSize],
     }
     for (int j = 0; j < B::NumBatch; ++j)
         I32LS::store(outputi32 + j * B::RegWidth, acc[j]);
+#elif defined(MIX9SVQ_SHIFTED_DOWN)
+    // Adapted from Momoku's AVX2 starBlockFused (ec76245), PERF-12.
+    // The bias cancels the +64 shift. Masking to seven bits keeps each pair
+    // product in int16. Only bytes outside [-64, 63] need a correction.
+    static_assert(OutSize == 64);
+    alignas(Alignment) int8_t shifted[OutSize];
+    uint64_t                  outside = 0;
+    for (int i = 0; i < OutSize; i += 32) {
+        // The high bit of x + 64 is set exactly when x is outside [-64, 63]
+        auto v = I8Op::add(I8LS::load(dotsum + i), I8Op::set1(64));
+        outside |= uint64_t(uint32_t(simde_mm256_movemask_epi8(v))) << i;
+        I8LS::store(shifted + i, simde_mm256_and_si256(v, I8Op::set1(127)));
+    }
+    simd::linear<OutSize, OutSize>(outputi32,
+                                   shifted,
+                                   w.value_corner_down.weight,
+                                   w.value_corner_down.bias);
+    if (UNLIKELY(outside))
+        correctShiftedDown<OutSize>(outputi32, dotsum, w.value_corner_down.weight, outside);
 #else
     // EVAL-01: InputBiased128=true -> single vpdpbusd on (dotsum ^ 0x80); the
     // -128*rowsum(w) correction was folded into value_corner_down.bias at load time
@@ -1121,6 +1197,42 @@ void Accumulator::move(const Weight<Mapping> &w, Color pieceColor, int x, int y)
 }
 
 #ifdef RAPFI_TESTS
+void ValueStep::run(std::vector<ValueStep>        &steps,
+                    const StarBlockWeight<64, 64> &first,
+                    const StarBlockWeight<64, 64> &other)
+{
+    // The EVAL-06 fixture uses a simple, nonconstant projection so the
+    // independent scalar reference can check the complete head.
+    auto heads = std::make_unique<Head[]>(2);
+    for (int h = 0; h < 2; ++h) {
+        auto &b        = heads[h].buckets[0];
+        b.value_corner = b.value_edge = b.value_center = b.value_quad = h ? other : first;
+        for (int i = 0; i < ValueDim; ++i) {
+            for (int j = 0; j < 4; ++j)
+                b.value_l1.weight[i * (FeatureDim + 4 * ValueDim) + FeatureDim + 4 * i + j] = 32;
+            b.value_l2.weight[i * ValueDim + i] = 127;
+            for (int r = 0; r < 3; ++r)
+                b.value_l3.weight[r * ValueDim + i] = (i + 1) * (r + 1) % 31 - 15;
+        }
+        MixWeightLoader<VQMapping>().preprocess(heads[h]);
+    }
+
+    Accumulator acc(15);
+    acc.currentVersion = 0;
+    auto &sum          = acc.valueSumTable[0];
+    sum.global.fill(0);
+    for (auto &step : steps) {
+        for (int g = 0; g < 9; ++g)
+            sum.group[g / 3][g % 3] = step.sums[g];
+        acc.groupMisses        = 0;
+        auto [win, loss, draw] = acc.evaluateValue(heads[step.second]);
+        step.scores            = {win, loss, draw};
+        step.misses            = acc.groupMisses;
+        std::memcpy(step.inputs, acc.groupInput, sizeof(acc.groupInput));
+        std::memcpy(step.outputs, acc.groupOutput, sizeof(acc.groupOutput));
+    }
+}
+
 void Accumulator::dump(AccumulatorDump &out) const
 {
     out.boardSize            = boardSize;
@@ -1140,6 +1252,8 @@ void Accumulator::dump(AccumulatorDump &out) const
         out.mapConv[i] = mapConv[outer[i]];
     const auto &sum = valueSumTable[currentVersion];
     out.global      = sum.global;
+    if (cachedGroupBucket)
+        std::memcpy(out.groupOutput.data(), groupOutput, sizeof(groupOutput));
     for (int i = 0; i < ValueSumType::NGroup; ++i)
         for (int j = 0; j < ValueSumType::NGroup; ++j)
             out.group[i][j] = sum.group[i][j];
@@ -1177,6 +1291,9 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
 
         std::memcpy(previous, input, sizeof(input));
         starBlock(groupOutput[y][x], input, weights);
+#ifdef RAPFI_TESTS
+        groupMisses |= 1 << (3 * y + x);
+#endif
     };
     evaluateGroup(0, 0, bucket.value_corner);
     evaluateGroup(0, 2, bucket.value_corner);

@@ -19,14 +19,42 @@
 #include "history.h"
 
 #include "../../game/board.h"
+#include "../searchconfig.h"
 #include "../searchthread.h"
 #include "searcher.h"
 #include "searchstack.h"
 
+#ifdef RAPFI_HISTORY_DIAGNOSTICS
+    #include <cstdio>
+#endif
 #include <cstring>
 #include <limits>
 
 namespace {
+
+#ifdef RAPFI_HISTORY_DIAGNOSTICS
+// One fixed-node search per process. Report each active thread at exit, outside the clock.
+thread_local struct HistoryCounters
+{
+    long long tt = 0, rewards = 0, penalties = 0, cutoffs = 0, first = 0, strong = 0;
+    long long attackDelta = 0, quietDelta = 0;
+
+    ~HistoryCounters()
+    {
+        std::fprintf(stderr,
+                     "History tt=%lld rewards=%lld penalties=%lld cutoffs=%lld first=%lld "
+                     "strong=%lld attackDelta=%lld quietDelta=%lld\n",
+                     tt,
+                     rewards,
+                     penalties,
+                     cutoffs,
+                     first,
+                     strong,
+                     attackDelta,
+                     quietDelta);
+    }
+} counters;
+#endif
 
 /// History and stats update bonus, based on depth
 constexpr int statBonus(Rule rule, Depth d)
@@ -77,7 +105,13 @@ void MainHistory::update(const Board &board, Pos pos, MoveHistoryType type, int 
 {
     const Color side  = board.sideToMove();
     auto       &entry = raw[side][pos][type];
+#ifdef RAPFI_HISTORY_DIAGNOSTICS
+    int before = entry.get();
+#endif
     entry << bonus;
+#ifdef RAPFI_HISTORY_DIAGNOSTICS
+    (type == HIST_ATTACK ? counters.attackDelta : counters.quietDelta) += entry.get() - before;
+#endif
     bonuses[side][pos][type] = int16_t(entry.get() * weights[side][type] / WeightScale);
 
     for (int ply : {0, 1}) {
@@ -115,7 +149,11 @@ void HistoryTracker::addSearchedMove(Pos move, Pos currentBestMove)
         quietsSearched[quietCount++] = move;
 }
 
-void HistoryTracker::updateBestmoveStats(Depth depth, Pos bestMove, Value bestValue)
+void HistoryTracker::updateBestmoveStats(Depth depth,
+                                         Pos   bestMove,
+                                         Value bestValue,
+                                         Value beta,
+                                         bool  balanceRoot)
 {
     // A pass (VCN defender) has no cell to index the history tables with
     if (bestMove == Pos::PASS)
@@ -125,7 +163,18 @@ void HistoryTracker::updateBestmoveStats(Depth depth, Pos bestMove, Value bestVa
     bool     oppo5  = board.p4Count(oppo, A_FIVE);
     bool     oppo4  = oppo5 || board.p4Count(oppo, B_FLEX4);
     Pattern4 selfP4 = board.pattern4(bestMove, self);
-    int      bonus  = statBonus(board.thisThread()->options().rule, depth);
+    // The balance root compares utility, so its window cannot grade the raw score.
+    const auto &options = board.thisThread()->options();
+    const bool  strong  = SearchCfg.strongCutoffBonus && !balanceRoot && !options.vcnMode.enabled()
+                        && depth >= 1.5f && int64_t(bestValue) > int64_t(beta) + 100;
+    int bonus = statBonus(options.rule, strong ? depth + 1.0f : depth);
+#ifdef RAPFI_HISTORY_DIAGNOSTICS
+    if (!balanceRoot && bestValue >= beta) {
+        ++counters.cutoffs;
+        counters.first += searchStack->moveCount == 1;
+        counters.strong += strong;
+    }
+#endif
 
     if (selfP4 >= H_FLEX3) {
         searchData->mainHistory.update(board, bestMove, HIST_ATTACK, bonus);
@@ -152,19 +201,40 @@ void HistoryTracker::updateBestmoveStats(Depth depth, Pos bestMove, Value bestVa
 
 void HistoryTracker::updateTTMoveStats(Depth depth, Pos ttMove, Value ttValue, Value beta)
 {
-    // Validate ttMove first. A TT probe can decode Pos::PASS from an aliased
-    // empty entry; isLegal accepts PASS as passable, but it addresses no
-    // board cell and has no history slot.
-    if (ttMove == Pos::PASS || !board.isLegal(ttMove))
+#ifdef RAPFI_HISTORY_DIAGNOSTICS
+    ++counters.tt;
+#endif
+    // Pass and missing moves have no cell or history slot.
+    if (!board.isInBoard(ttMove) || !board.isEmpty(ttMove))
         return;
 
-    Color    self = board.sideToMove(), oppo = ~self;
-    bool     oppo5  = board.p4Count(oppo, A_FIVE);
-    bool     oppo4  = oppo5 || board.p4Count(oppo, B_FLEX4);
-    Pattern4 selfP4 = board.pattern4(ttMove, self);
-    int      bonus  = statBonus(board.thisThread()->options().rule, depth);
+    Color self = board.sideToMove(), oppo = ~self;
+    if (board.p4Count(oppo, A_FIVE))
+        return;
 
-    if (!oppo4 && selfP4 < H_FLEX3) {
+    Pattern4    selfP4  = board.pattern4(ttMove, self);
+    const auto &options = board.thisThread()->options();
+    int         bonus   = statBonus(options.rule, depth);
+    if (SearchCfg.ttAttackHistory && !options.vcnMode.enabled()) {
+        // FORBID sorts below H_FLEX3. Reject true fouls before the quiet path.
+        if (options.rule == RENJU && self == BLACK && selfP4 == FORBID
+            && board.checkForbiddenPoint(ttMove))
+            return;
+        if (selfP4 >= H_FLEX3) {
+            // statBonus can be negative near the leaves.
+            int magnitude = std::max(1, bonus);
+#ifdef RAPFI_HISTORY_DIAGNOSTICS
+            ++(ttValue >= beta ? counters.rewards : counters.penalties);
+#endif
+            searchData->mainHistory.update(board,
+                                           ttMove,
+                                           HIST_ATTACK,
+                                           ttValue >= beta ? magnitude : -magnitude);
+            return;
+        }
+    }
+
+    if (selfP4 < H_FLEX3 && !board.p4Count(oppo, B_FLEX4)) {
         // Bonus for a quiet ttMove that fails high
         if (ttValue >= beta)
             updateQuietStats(ttMove, bonus);

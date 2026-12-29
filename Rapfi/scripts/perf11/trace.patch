@@ -1,0 +1,36 @@
+--- a/tests/mix9svq_acc_tests.cpp
++++ b/tests/mix9svq_acc_tests.cpp
+@@ -434,4 +434,22 @@
+     assert(bitsOf(v.draw()) == bitsOf(vf.draw()));
+
++    // Compare the complete observable state across separately compiled kernels.
++    static std::ofstream trace(std::getenv("PERF11_TRACE"), std::ios::binary);
++    auto write = [](const auto &x) { trace.write(reinterpret_cast<const char *>(&x), sizeof(x)); };
++    write(d.version);
++    for (const auto &shape : d.indexTable)
++        write(shape);
++    for (const auto &row : d.mapSum)
++        write(row);
++    for (int y = 1; y <= board.size(); ++y)
++        for (int x = 1; x <= board.size(); ++x)
++            write(d.mapConv[y * (board.size() + 2) + x]);
++    write(d.global);
++    write(d.group);
++    write(d.groupOutput);
++    write(bitsOf(v.win()));
++    write(bitsOf(v.loss()));
++    write(bitsOf(v.draw()));
++
+     if (withPolicy) {
+         PolicyBuffer p(board.size()), pf(board.size());
+@@ -441,6 +459,9 @@
+         fresh.evaluatePolicy(board, pf);
+         for (int i = 0; i < board.cellCount(); ++i)
+-            if (p.getComputeFlag(i))
++            if (p.getComputeFlag(i)) {
++                write(bitsOf(p(i)));
+                 assert(bitsOf(p(i)) == bitsOf(pf(i)));
++            }
++        assert(trace);
+
+         AccumulatorDump c = dump(line.ev, side);

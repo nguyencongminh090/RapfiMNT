@@ -1,0 +1,19 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -769,7 +769,16 @@
+                 }
+             }
+             else {
++#if defined(USE_AVX512) && defined(USE_VNNI)
++                // Each VNNI dot product consumes exactly four input bytes.
++                static_assert(InSize == 64);
++                const auto packets = _mm512_loadu_si512(input);
++                uint64_t active = _mm512_test_epi32_mask(packets, packets);
++                while (active) {
++                    const int i = 4 * pop_lsb(active);
++#else
+                 for (int i = 0; i < InSize; i += 4) {
++#endif
+                     int32_t word;
+                     std::memcpy(&word, input + i, sizeof(word));
+ #ifdef RAPFI_TESTS

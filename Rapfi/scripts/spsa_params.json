@@ -1,0 +1,53 @@
+{
+ "schema": "rapfi-tune-params-v1",
+ "parameters": [
+  {
+   "name": "policy_reduction_scale",
+   "engine": "PolicyReductionScale",
+   "function": "policyReduction",
+   "group": "policy",
+   "unit": "0.01 plies per 0.1 policy score",
+   "rounding": "nearest integer, ties to even",
+   "evaluators": ["mix9svq"],
+   "clocks": ["turn", "nodes"],
+   "rules": {"freestyle": {"default": 360, "min": 180, "max": 540, "step": 50},
+             "standard": {"default": 176, "min": 60, "max": 300, "step": 35}}
+  },
+  {
+   "name": "policy_reduction_bias",
+   "engine": "PolicyReductionBias",
+   "function": "policyReduction",
+   "group": "policy",
+   "unit": "0.01 plies",
+   "rounding": "nearest integer, ties to even",
+   "evaluators": ["mix9svq"],
+   "clocks": ["turn", "nodes"],
+   "rules": {"freestyle": {"default": 253, "min": 120, "max": 400, "step": 40},
+             "standard": {"default": 264, "min": 140, "max": 390, "step": 30}}
+  },
+  {
+   "name": "policy_prune_bias",
+   "engine": "PPBias",
+   "function": "policyPruningScore",
+   "group": "policy",
+   "unit": "move score (1/32 policy unit)",
+   "rounding": "nearest integer, ties to even",
+   "evaluators": ["mix9svq"],
+   "clocks": ["turn", "nodes"],
+   "rules": {"freestyle": {"default": 372, "min": 200, "max": 540, "step": 40},
+             "standard": {"default": 363, "min": 200, "max": 540, "step": 40}}
+  },
+  {
+   "name": "policy_prune_scale",
+   "engine": "PPScale",
+   "function": "policyPruningScore",
+   "group": "policy",
+   "unit": "move score per ply",
+   "rounding": "nearest integer, ties to even",
+   "evaluators": ["mix9svq"],
+   "clocks": ["turn", "nodes"],
+   "rules": {"freestyle": {"default": 48, "min": 10, "max": 100, "step": 10},
+             "standard": {"default": 63, "min": 20, "max": 110, "step": 10}}
+  }
+ ]
+}

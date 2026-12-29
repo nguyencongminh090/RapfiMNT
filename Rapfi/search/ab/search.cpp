@@ -22,6 +22,10 @@
 #include "../../database/dbclient.h"
 #include "../../eval/eval.h"
 #include "../../eval/evaluator.h"
+#include "../../eval/mix9svqnnue.h"
+#ifdef USE_ORT_EVALUATOR
+    #include "../../eval/onnxevaluator.h"
+#endif
 #include "../../game/board.h"
 #include "../../game/movegen.h"
 #include "../../game/wincheck.h"
@@ -41,12 +45,23 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#ifdef RAPFI_TESTS
+    #include <cstdio>
+    #include <cstdlib>
+#endif
 #include <iomanip>
 #include <limits>
 #include <new>
 #include <optional>
 #include <random>
 #include <tuple>
+
+#ifdef RAPFI_TESTS
+namespace Search::AB {
+void seedNullMove(SearchStack *ss);
+void observeNullHistory(const SearchStack *ss);
+}  // namespace Search::AB
+#endif
 
 using namespace Search;
 using namespace Search::AB;
@@ -315,6 +330,33 @@ Value vcfdefend(Board       &board,
 
 }  // namespace
 
+// SEARCH-25, adapted from upstream Rapfi 17e9e7d (2026-12-28).
+// Zero-increment clocks can qualify for a block, but never for the increment plan.
+// SEARCH-28 (2026-12-29): a pool needs its own switch and is limited to Standard 15x15.
+bool Search::AB::useGameClock(const SearchOptions &opts, ClockContext context)
+{
+    const SearchOptions defaults;
+    const bool pool = context.workers > 1 && TimeCfg.multiThreadClock && opts.rule == STANDARD
+                      && context.boardSize == 15;
+    return opts.gameBalance > 0 && opts.gameBalance != std::numeric_limits<Time>::max()
+           && opts.timeLimit && opts.matchTime > 0 && opts.turnTime == opts.matchTime
+           && (context.workers == 1 || pool) && context.nativeNNUE && !context.database
+           && !context.inPonder && !opts.pondering && !opts.vcnMode.enabled() && opts.multiPV == 1
+           && opts.strengthLevel == 100 && !opts.balanceMode && !opts.swapable
+           && opts.rule.opRule == GameRule::FREEOPEN && opts.blockMoves.empty()
+           && opts.rootMovesWhitelist.empty() && !opts.maxNodes
+           && opts.startDepth == defaults.startDepth && opts.maxDepth == defaults.maxDepth
+           && SearchCfg.maxSearchDepth == SearchConfig {}.maxSearchDepth;
+}
+
+// A single generated legal move can also mean a lost double threat or a quiet last cell.
+bool Search::AB::isUniqueBlock(const Board &board, const RootMoves &moves)
+{
+    const Color us = board.sideToMove();
+    return moves.size() == 1 && !board.p4Count(us, A_FIVE) && board.p4Count(~us, A_FIVE) == 1
+           && board.pattern4(moves.front().pv.front(), ~us) == A_FIVE;
+}
+
 void ABSearchData::clearData(SearchThread &th)
 {
     multiPv         = 1;
@@ -323,9 +365,15 @@ void ABSearchData::clearData(SearchThread &th)
     completedDepth  = 0;
     bestMoveChanges = 0;
     singularRoot    = false;
+    compactSearch   = false;
+    gameClock       = false;
+    onePassBlock    = false;
+    halfPly         = false;
+    poolNodeShare   = false;
 #ifdef MULTI_THREADING
     pvNodeCounters.reset();
 #endif
+    policyCache = {};
     mainHistory.clear(th.options().rule);
     counterMoveHistory.init(std::make_pair(Pos::NONE, NONE));
 }
@@ -357,9 +405,10 @@ void ABSearcher::clear(SearchEngine &pool, bool clearAllMemory)
 void ABSearcher::preparePvNodeCounters(SearchThread &th)
 {
 #ifdef MULTI_THREADING
-    const size_t count = th.rootMoves.size();
-    if (th.engine.size() <= 1 || count == 0 || !(th.options().infoMode & SearchOptions::INFO_DETAIL)
-        || th.engine.ctx.inPonder)
+    const size_t count  = th.rootMoves.size();
+    const bool   detail = th.options().infoMode & SearchOptions::INFO_DETAIL;
+    if (th.engine.size() <= 1 || count == 0 || th.engine.ctx.inPonder
+        || !(detail || th.searchDataAs<ABSearchData>()->poolNodeShare))
         return;
 
     // Worker copies are complete, and search tasks have not been launched yet.
@@ -373,7 +422,11 @@ void ABSearcher::preparePvNodeCounters(SearchThread &th)
                 worker->rootMoves[i].nodeId = static_cast<uint32_t>(i);
             }
             auto &row = worker->searchDataAs<ABSearchData>()->pvNodeCounters;
-            row       = std::make_unique<ABSearchData::PvNodeCounterBlock[]>((count + 7) / 8);
+    #ifdef RAPFI_TESTS
+            if (worker->searchDataAs<ABSearchData>()->failPvNodeCounters)
+                throw std::bad_alloc();
+    #endif
+            row = std::make_unique<ABSearchData::PvNodeCounterBlock[]>((count + 7) / 8);
             for (size_t i = 0; i < count; ++i)
                 row[i / 8].values[i % 8].store(0, std::memory_order_relaxed);
         }
@@ -381,8 +434,9 @@ void ABSearcher::preparePvNodeCounters(SearchThread &th)
     catch (const std::bad_alloc &) {
         for (const auto &worker : th.engine)
             worker->searchDataAs<ABSearchData>()->pvNodeCounters.reset();
-        MESSAGEL("Candidate node statistics unavailable (out of memory); "
-                 "NODES counts main-thread PV nodes only");
+        if (detail)
+            MESSAGEL("Candidate node statistics unavailable (out of memory); "
+                     "NODES counts main-thread PV nodes only");
     }
 #endif
 }
@@ -402,6 +456,22 @@ uint64_t ABSearcher::pvNodesSearched(const SearchThread &th, const RootMove &mov
     }
 #endif
     return move.numNodes;
+}
+
+ABSearcher::NodeShare ABSearcher::leaderShare(const SearchThread &th) const
+{
+    const RootMove &leader = th.rootMoves.front();
+#ifdef MULTI_THREADING
+    const auto &sd = *th.searchDataAs<ABSearchData>();
+    if (sd.poolNodeShare && sd.pvNodeCounters) {
+        // Read the leader first. Its acquire loads make the nodes it counts visible to the total,
+        // which can only run ahead. A leader above the total is not evidence of anything.
+        const uint64_t nodes = pvNodesSearched(th, leader);
+        const uint64_t total = th.engine.nodesSearched();
+        return nodes <= total ? NodeShare {nodes, total} : NodeShare {};
+    }
+#endif
+    return {leader.numNodes, th.numNodes.load(std::memory_order_relaxed)};
 }
 
 const RootMove *ABSearcher::searchMain(SearchThread &th)
@@ -439,6 +509,54 @@ const RootMove *ABSearcher::searchMain(SearchThread &th)
         }
     }
 
+    // The other workers are idle until runOnAllThreads() below. All of them must qualify.
+    const bool nativeNNUE = std::all_of(th.engine.begin(), th.engine.end(), [](const auto &worker) {
+#ifdef USE_ORT_EVALUATOR
+        if (dynamic_cast<const Evaluation::onnx::OnnxEvaluator *>(worker->evaluator.get()))
+            return false;
+#endif
+        return bool(worker->evaluator);
+    });
+    auto &sd     = *th.searchDataAs<ABSearchData>();
+    sd.gameClock = useGameClock(
+        opts,
+        {th.engine.size(), nativeNNUE, bool(th.dbClient), ctx.inPonder, th.board->size()});
+
+    const bool plan  = sd.gameClock && TimeCfg.incrementPlan && opts.increment > 0;
+    const bool block = sd.gameClock && TimeCfg.onePassBlock && isUniqueBlock(*th.board, th.rootMoves);
+    sd.halfPly       = plan && TimeCfg.halfPly;
+    if (plan || block) {
+        // A later timeout command may have reset the legacy balance.
+        TimeControl clock = ctx.timectl;
+        if (opts.gameBalance != opts.timeLeft)
+            clock.init(opts.turnTime, opts.matchTime, opts.gameBalance,
+                       {th.board->ply(), th.board->movesLeft()}, ctx.playOrigin);
+
+        sd.onePassBlock = block && !clock.isAmple();
+        if (plan || sd.onePassBlock)
+            ctx.timectl = clock;
+        if (plan) {
+            const int pliesLeft =
+                std::min(th.board->movesLeft(), opts.maxMoves - th.board->nonPassMoveCount());
+            ctx.timectl.planIncrement(opts.rule, opts.turnTime, opts.gameBalance, opts.increment,
+                                      {th.board->ply(), pliesLeft});
+        }
+    }
+
+    if (TimeCfg.openingClock && sd.gameClock && !sd.onePassBlock && opts.increment == 0
+        && opts.rule == STANDARD && th.board->size() == 15 && th.engine.size() == 1
+        && opts.gameBalance == opts.timeLeft && opts.gameBalance >= opts.matchTime / 2)
+        ctx.timectl.boostOpening(th.board->ply());
+
+    // Replanning can change the cap. Trivial replies and forced database moves
+    // have already been handled. Return a filtered root without scoring a PV.
+    if (ctx.playOrigin && (th.engine.isTerminating() || checkTimeupCondition(ctx.timectl))) {
+        ctx.bestMove = th.rootMoves.front().pv.front();
+        return nullptr;
+    }
+
+    // A one-pass block is too shallow for the node share to matter.
+    sd.poolNodeShare = th.engine.size() > 1 && ctx.timectl.isPlanned() && !sd.onePassBlock;
     preparePvNodeCounters(th);
 
     // The table depends on the thread count, which can change without a clear().
@@ -448,14 +566,25 @@ const RootMove *ABSearcher::searchMain(SearchThread &th)
     // Init transposition table generation
     TT.incGeneration();
 
-    // Starts worker threads, then starts main thread
     ctx.printer.printSearchStarts(th, ctx.timectl);
-    th.engine.runOnAllThreads([this](SearchThread &t) { search(t); }, true);
-
-    // Select best thread according to eval and completed depth when needed
     SearchThread *bestThread = &th;
-    if (opts.multiPV == 1 && !SkillMovePicker(opts.strengthLevel).enabled() && !opts.balanceMode)
-        bestThread = pickBestThread(th.engine);
+    if (sd.onePassBlock && th.engine.size() > 1) {
+        // SEARCH-28: only the main loop is capped. Other workers would search on and delay the
+        // reply, and a worker that holds just a copy of the root has no result to vote with.
+        search(th);
+        // The pass ends at its cap or at the soft limit. Stop the pool in both cases, as every
+        // other timed pool search does, so the next root's setup does not depend on timing.
+        th.engine.stopAfterIteration();
+    }
+    else {
+        // Starts worker threads, then starts main thread
+        th.engine.runOnAllThreads([this](SearchThread &t) { search(t); }, true);
+
+        // Select best thread according to eval and completed depth when needed
+        if (opts.multiPV == 1 && !SkillMovePicker(opts.strengthLevel).enabled()
+            && !opts.balanceMode)
+            bestThread = pickBestThread(th.engine);
+    }
 
     if (opts.balanceMode == SearchOptions::BALANCE_NONE && dbWinMove
         && bestThread->rootMoves[0].value < VALUE_MATE_IN_MAX_PLY) {
@@ -484,6 +613,43 @@ const RootMove *ABSearcher::searchMain(SearchThread &th)
     return &bestThread->rootMoves[0];
 }
 
+// PERF-13 (2026-12-28), adapted from Rapfi 25c99b8. A capped search needs
+// an explicit grant from the idle controller. Mix10 can switch heads at the same position.
+bool Search::AB::cacheEnabled(const SearchOptions  &options,
+                              const std::type_info &type,
+                              size_t                ttKB,
+                              bool                  ponder,
+                              bool                  database,
+                              bool                  training)
+{
+    return (!options.maxMemoryBytes || options.policyCacheEntries) && !options.vcnMode.enabled()
+           && !ponder && !database && !training && ttKB >= 8192
+           && type == typeid(Evaluation::mix9svq::Evaluator);
+}
+
+bool Search::AB::compactSearch(const SearchOptions  &opts,
+                               const Board          &board,
+                               const std::type_info &type,
+                               bool                  ponder,
+                               bool                  database)
+{
+    return opts.rule == STANDARD && opts.rule.opRule == GameRule::FREEOPEN && board.size() == 15
+           && board.fullBoardCandidates() && type == typeid(Evaluation::mix9svq::Evaluator)
+           && !database && !ponder && !opts.pondering && !opts.vcnMode.enabled()
+           && !opts.isAnalysisMode() && opts.multiPV == 1 && opts.strengthLevel == 100
+           && !opts.balanceMode && !opts.swapable && opts.rootMovesWhitelist.empty()
+           && opts.blockMoves.empty();
+}
+
+bool Search::AB::useCompactCandidates(const Board &board, bool pv, Depth depth, Pos skipMove)
+{
+    if (pv || depth <= 0 || depth > 2 || skipMove || board.ply() > 80 || board.passMoveCount())
+        return false;
+    const Color oppo = ~board.sideToMove();
+    return !board.p4Count(oppo, A_FIVE) && !board.p4Count(oppo, B_FLEX4)
+           && !board.p4Count(oppo, C_BLOCK4_FLEX3);
+}
+
 void ABSearcher::search(SearchThread &th)
 {
     ABSearchData  &sd        = *th.searchDataAs<ABSearchData>();
@@ -493,10 +659,47 @@ void ABSearcher::search(SearchThread &th)
     StackArray     stackArray(MAX_PLY, initValue);
     Value          bestValue           = -VALUE_INFINITE;
     Pos            lastBestMove        = Pos::NONE;
-    int            lastMoveChangeDepth = 0;
+    Depth          lastMoveChangeDepth = 0;
     float          timeReduction = 1.0f, totalBestMoveChanges = 0.0f;
-    int            firstMateDepth = 0, firstSingularDepth = 0;
+    Depth          firstMateDepth = 0, firstSingularDepth = 0;
     SearchThread  *mainThread = (&th == th.engine.main() ? th.engine.main() : nullptr);
+
+#ifdef RAPFI_TESTS
+    if (sd.observeSearch)
+        sd.observeSearch(th.id);
+#endif
+
+#ifdef POLICY_TRAINING
+    constexpr bool training = true;
+#else
+    constexpr bool training = false;
+#endif
+    // Avoid reading TT size or worker count while a ponder can be draining.
+    const bool  ponder = ctx.inPonder;
+    const auto *net    = th.evaluator.get();
+    sd.compactSearch =
+        SearchCfg.compactCandidates && !training && net
+        && compactSearch(options, *th.board, typeid(*net), ponder, bool(th.dbClient));
+    if (net
+        && cacheEnabled(options,
+                        typeid(*net),
+                        ponder ? 0 : TT.hashSizeKB(),
+                        ponder,
+                        bool(th.dbClient),
+                        training))
+        sd.policyCache.allocate(th.engine.size(),
+                                options.maxMemoryBytes ? options.policyCacheEntries
+                                                       : MainPolicyCache::Capacity);
+
+#ifdef RAPFI_TESTS
+    if (!ponder && std::getenv("RAPFI_CACHE_STATS"))
+        std::fprintf(stderr,
+                     "ab-memory workers=%zu tt_kb=%zu slots=%zu entry_bytes=%zu\n",
+                     th.engine.size(),
+                     TT.hashSizeKB(),
+                     sd.policyCache.entries ? sd.policyCache.mask + 1 : 0,
+                     sizeof(MainPolicyCache::Entry));
+#endif
 
     // Init VCN level of the root. Every other ply derives its level from its parent.
     if (options.vcnMode.enabled())
@@ -517,8 +720,15 @@ void ABSearcher::search(SearchThread &th)
     // Limit multiPV to the size of root moves
     sd.multiPv = std::min<uint32_t>(sd.multiPv, th.rootMoves.size());
 
-    for (sd.rootDepth = startDepth; sd.rootDepth <= maxDepth && !th.engine.isTerminating();
-         sd.rootDepth = pickNextDepth(th.engine, th.id, sd.rootDepth)) {
+    // Cap the loop, so PV publication, time checks and feedback still run normally.
+    if (sd.onePassBlock)
+        maxDepth = startDepth;
+
+    // Depth remains fractional through aspiration. The protocol and worker votes use whole plies.
+    for (Depth depth = Depth(startDepth); depth <= maxDepth && !th.engine.isTerminating();
+         depth = sd.halfPly ? depth + 0.5f : Depth(pickNextDepth(th.engine, th.id, sd.rootDepth))) {
+        sd.rootDepth = int(depth);
+
         // Sync modifications in database client to database storage
         if (th.dbClient && ctx.timectl.elapsed() > 5000)
             th.dbClient->sync(false);
@@ -543,7 +753,7 @@ void ABSearcher::search(SearchThread &th)
                              *th.board,
                              stackArray.rootStack(),
                              th.rootMoves[sd.pvIdx].previousValue,
-                             Depth(sd.rootDepth));
+                             depth);
 
             // Send out various information to GUI
             if (mainThread) {
@@ -574,7 +784,7 @@ void ABSearcher::search(SearchThread &th)
         bestValue = th.rootMoves[0].value;
         if (th.rootMoves[0].pv[0] != lastBestMove) {
             lastBestMove        = th.rootMoves[0].pv[0];
-            lastMoveChangeDepth = sd.rootDepth;
+            lastMoveChangeDepth = depth;
         }
 
         if (!mainThread)
@@ -582,19 +792,19 @@ void ABSearcher::search(SearchThread &th)
 
         // Check if we have won or lost, or having only one legal move.
         bool isMate = std::abs(th.rootMoves[0].value) >= VALUE_MATE_IN_MAX_PLY;
-        if (isMate && !firstMateDepth)
-            firstMateDepth = sd.rootDepth;
-        if (sd.singularRoot && !firstSingularDepth)
-            firstSingularDepth = sd.rootDepth;
+        if (isMate && firstMateDepth == 0)
+            firstMateDepth = depth;
+        if (sd.singularRoot && firstSingularDepth == 0)
+            firstSingularDepth = depth;
 
         // Stop thinking if we are not in analysis mode, inPonder mode, or random move mode
         if (!options.isAnalysisMode() && !ctx.inPonder && !rmp.enabled()) {
-            if (isMate && sd.rootDepth - firstMateDepth >= SearchCfg.numIterationAfterMate)
+            if (isMate && elapsedPlies(depth, firstMateDepth) >= SearchCfg.numIterationAfterMate)
                 th.engine.stopThinking();
             // (Not in VCN: a forced root move, e.g. a block, says nothing about whether the
             // attack still wins, and stopping early can hide it.)
             else if (sd.singularRoot && !options.vcnMode.enabled()
-                     && sd.rootDepth - firstSingularDepth
+                     && elapsedPlies(depth, firstSingularDepth)
                             >= SearchCfg.numIterationAfterSingularRoot) {
                 ctx.markPonderingAvailable();
                 th.engine.stopThinking();
@@ -613,13 +823,18 @@ void ABSearcher::search(SearchThread &th)
                 totalBestMoveChanges += tsd.bestMoveChanges.exchange(0);
             }
 
+            const int       stablePlies = elapsedPlies(depth, lastMoveChangeDepth);
+            const NodeShare nodes       = leaderShare(*mainThread);
+
             // Stop the search if exceeds time limit (do not stop in inPonder mode)
             if (ctx.timectl.checkStop({sd.rootDepth,
-                                       lastMoveChangeDepth,
+                                       sd.rootDepth - stablePlies,
                                        bestValue,
                                        previousBestValue,
                                        previousTimeReduction,
-                                       totalBestMoveChanges / th.engine.size()},
+                                       totalBestMoveChanges / th.engine.size(),
+                                       nodes.leader,
+                                       nodes.total},
                                       timeReduction)
                 && !ctx.inPonder) {
                 // Start pondering after foreground searching naturally ended
@@ -629,6 +844,17 @@ void ABSearcher::search(SearchThread &th)
         }
     }
 
+#ifdef RAPFI_TESTS
+    if (sd.policyCache.probes && std::getenv("RAPFI_CACHE_STATS"))
+        std::fprintf(stderr,
+                     "cache slots=%zu bytes=%zu probes=%zu hits=%zu\n",
+                     sd.policyCache.mask + 1,
+                     sizeof(MainPolicyCache::Entry),
+                     sd.policyCache.probes,
+                     sd.policyCache.hits);
+#endif
+    sd.policyCache.entries.reset();
+
     // Sync modifications in database client to database storage
     if (th.dbClient)
         th.dbClient->sync();
@@ -637,8 +863,10 @@ void ABSearcher::search(SearchThread &th)
         return;
 
     // Save time adjustment information for next search
-    previousBestValue     = bestValue;
-    previousTimeReduction = timeReduction;
+    if (!sd.onePassBlock || sd.completedDepth) {
+        previousBestValue     = bestValue;
+        previousTimeReduction = timeReduction;
+    }
 
     // If random move picker is enabled, swap best PV line with a sub-optimal one
     if (rmp.enabled()) {
@@ -707,6 +935,11 @@ void aspirationSearch(Rule rule, Board &board, SearchStack *ss, Value prevValue,
     ABSearchData  *searchData  = thisThread->searchDataAs<ABSearchData>();
     SearchContext &ctx         = thisThread->engine.ctx;
     int            failHighCnt = 0;
+
+#ifdef RAPFI_TESTS
+    if (searchData->observeAspiration)
+        searchData->observeAspiration(thisThread->id, depth);
+#endif
 
     // Reset aspiration window starting size if aspiration windows is enabled and
     // we are not in balance move mode (no aspiration window for balance move mode).
@@ -1360,6 +1593,9 @@ Value search(Board       &board,
     SearchThread  *thisThread = board.thisThread();
     ABSearchData  *searchData = thisThread->searchDataAs<ABSearchData>();
     SearchOptions &options    = thisThread->options();
+#ifdef RAPFI_TESTS
+    observeNullHistory(ss);
+#endif
     const bool     balanceRoot = RootNode && options.balanceMode;
     // Terminal and blocked-root fallbacks still publish raw scores.
     auto rootFallback = [&](Value rawValue) {
@@ -1554,8 +1790,14 @@ Value search(Board       &board,
         && !vcnEnabled                       // VCN has its own pass for the defender
         && board.getLastMove() != Pos::PASS  // No consecutive pass moves
         && ss->staticEval >= beta + nullMoveMargin<Rule>(depth)) {
-        Depth r         = nullMoveReduction<Rule>(depth);
-        ss->currentMove = Pos::PASS;
+#ifdef RAPFI_TESTS
+        seedNullMove(ss);
+#endif
+        // SEARCH-23 (2026-12-28): a pass must not inherit a sibling's threats.
+        Depth r           = nullMoveReduction<Rule>(depth);
+        ss->currentMove   = Pos::PASS;
+        ss->moveP4[BLACK] = NONE;
+        ss->moveP4[WHITE] = NONE;
 
         (ss + 1)->numNullMoves++;
         TT.prefetch(board.zobristKeyAfter(Pos::PASS));  // pre-make: see Step 14
@@ -1651,6 +1893,9 @@ moves_loop:
                       1.0f,
                       vcnDefenderPass,
                       vcnIsAttacker,  // threat-strength ordering for the VCN attacker
+                      searchData->policyCache.entries ? &searchData->policyCache : nullptr,
+                      Rule == STANDARD && !PvNode && searchData->compactSearch
+                          && useCompactCandidates(board, PvNode, depth, skipMove),
                   });
 
     // Step 11. Loop through all legal moves until no moves remain
@@ -1663,20 +1908,15 @@ moves_loop:
                                           bestValue,
                                           moveCount,
                                           depth,
-                                          improvement > 0)) {
-            // Preserve the reused SearchStack::moveP4 state left by the original continue-loop:
-            // null-move pruning (Step 9) does not reset ss->moveP4, so a later sibling at the
-            // same ply can observe this slot via (ss - 2)->moveP4. Under !oppo4, MAIN_MOVES
-            // always trailed off on a NONE/NONE cell; under oppo4, a forced 1-move reply kept
-            // its pattern4 untouched.
-            if (!oppo4) {
-                ss->moveP4[BLACK] = NONE;
-                ss->moveP4[WHITE] = NONE;
-            }
+                                          improvement > 0))
             break;
-        }
 #endif
         Pos move = mp();
+        // Both pruning guards require a non-losing result. While all
+        // replies lose, exhaust the original set before publishing a loss.
+        if (!move && Rule == STANDARD && !PvNode && searchData->compactSearch
+            && mp.expandCandidates(bestValue))
+            move = mp();
         if (!move)
             break;
 #ifdef POLICY_TRAINING
@@ -1846,6 +2086,9 @@ moves_loop:
                 std::max(ttValue - singularMargin<Rule>(depth, formerPv), -VALUE_MATE);
 
             // Exclude ttMove from the reduced depth search to see the value of second best move
+            // Keep the entire verification subtree on the original candidate set.
+            const bool compact        = searchData->compactSearch;
+            searchData->compactSearch = false;
             ss->skipMove = move;
             value        = search<Rule, NonPV>(board,
                                         ss,
@@ -1854,6 +2097,7 @@ moves_loop:
                                         depth - singularReduction(depth, formerPv),
                                         cutNode);
             ss->skipMove = Pos::NONE;
+            searchData->compactSearch = compact;
 
             // Every non-ttMove alternative was blocked by database records: the
             // exclusion search produced no real score, so treat the ttMove as
@@ -2169,7 +2413,7 @@ moves_loop:
     }
     // If we have found a best move, update move heuristics
     else if (bestMove)
-        histTracker.updateBestmoveStats(depth, bestMove, balanceRoot ? bestRawValue : bestValue);
+        histTracker.updateBestmoveStats(depth, bestMove, bestRawValue, beta, balanceRoot);
 
     // Step 20. Update database record
     Bound bound = bestValue >= (balanceRoot ? Value(std::abs(options.balanceBias)) : beta)
@@ -2634,3 +2878,12 @@ Value vcfdefend(Board       &board,
 }
 
 }  // namespace
+
+#ifdef RAPFI_TESTS
+Value Search::AB::searchCompactNode(Board &board)
+{
+    StackArray stack(MAX_PLY, VALUE_ZERO);
+    stack.rootStack()->currentMove = board.getLastMove();
+    return search<STANDARD, NonPV>(board, stack.rootStack() + 1, VALUE_ZERO, Value(1), 1.5f, false);
+}
+#endif

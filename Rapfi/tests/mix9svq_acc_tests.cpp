@@ -145,6 +145,18 @@ makeNet(bool dense, uint64_t seed, int convRange, int vqRows = VQRows, bool extr
             v = int16_t(rng.range(-convRange, convRange - 1));
     for (auto &v : net->dwBias)
         v = int16_t(rng.range(-convRange, convRange - 1));
+    if (extremes) {
+        // Channel zero is 32500 on empty interior cells. A single changed
+        // line adds 1021 before wrapping. Adjacent ReLU deltas sum to -65000.
+        for (int m = 0; m < 2; ++m) {
+            net->rows[(m * VQRows + 0) * FeatureDim] = 0;
+            net->rows[(m * VQRows + 1) * FeatureDim] = 511;
+        }
+        for (auto &kernel : net->dwWeight)
+            kernel[0] = 0;
+        net->dwWeight[4][0] = 32767;
+        net->dwBias[0]      = 32500;
+    }
 
     const uint32_t base     = dense ? 0x0ceabe4au : 0x84a071feu;
     const uint32_t archHash = base ^ ((4u << 20) | (8u << 14) | (4u << 8) | 8u);
@@ -187,6 +199,18 @@ const SyntheticNet &vqNet()
 const SyntheticNet &wrapNet()
 {
     static auto net = makeNet(false, 5, 32768);
+    return *net;
+}
+
+const SyntheticNet &denseNet()
+{
+    static auto net = makeNet(true, 9, 4096);
+    return *net;
+}
+
+const SyntheticNet &extremeNet()
+{
+    static auto net = makeNet(false, 119, 32768, 2, true);
     return *net;
 }
 
@@ -854,22 +878,21 @@ void test_accumulator_extremeDirectChannels_matchWideOracle()
 {
     // Arrange
     const int n     = MAX_BOARD_SIZE;
-    auto      net   = makeNet(false, 119, 32768, 2, true);
-    auto      ev    = makeEvaluator(*net, n);
-    auto      fresh = makeEvaluator(*net, n);
+    auto      ev    = makeEvaluator(extremeNet(), n);
+    auto      fresh = makeEvaluator(extremeNet(), n);
     Line      line(n, *ev);
 
     // Act
     line.play(Pos(n / 2, n / 2));
 
     // Assert
-    checkNode(line, *fresh, *net, true);
+    checkNode(line, *fresh, extremeNet(), true);
 }
 
 void test_accumulator_denseMapping_matchesOracle()
 {
     // Arrange
-    static auto net   = makeNet(true, 9, 4096);
+    const auto *net   = &denseNet();
     const int   n     = 15;
     auto        ev    = makeEvaluator(*net, n);
     auto        fresh = makeEvaluator(*net, n);
@@ -890,10 +913,141 @@ void test_accumulator_denseMapping_matchesOracle()
     }
 }
 
+// PERF-11. A pass flushes the opposite perspective without changing any stones.
+void checkBoth(Line &line, const SyntheticNet &net, bool policy = false)
+{
+    for (int i = 0; i < 2; ++i) {
+        auto fresh = makeEvaluator(net, line.board.size());
+        checkNode(line, *fresh, net, policy);
+        if (!i)
+            line.play(Pos::PASS);
+    }
+    line.undo();
+}
+
+void move_emptyAndSingletonGroups_matchOracle()
+{
+    // At (0,0) the 19x19 plan has lengths 34,4,0,4,1,0,0,0,0.
+    auto ev = makeEvaluator(vqNet(), 19);
+    Line line(19, *ev);
+    line.play(Pos(0, 0));
+    checkBoth(line, vqNet());
+}
+
+void move_oddGroupTail_preservesNextGroup()
+{
+    // The 25-cell first group is followed immediately by a 7-cell group.
+    auto ev = makeEvaluator(denseNet(), 15);
+    Line line(15, *ev);
+    line.play(Pos(0, 0));
+    checkBoth(line, denseNet());
+}
+
+void move_pairedOutputs_wrapBeforeRelu()
+{
+    auto ev = makeEvaluator(extremeNet(), 22);
+    Line line(22, *ev);
+    line.play(Pos(11, 11));
+    checkBoth(line, extremeNet());
+    const auto d = dump(*ev, WHITE);
+    for (int x : {8, 9})
+        assert(d.mapConv[12 * 24 + x + 1][0] == 32500 + 1021 - 65536);
+}
+
+void move_pairSumExceedsInt16_matchesWideSum()
+{
+    auto       ev = makeEvaluator(extremeNet(), 22);
+    Line       line(22, *ev);
+    const auto parent = dump(*ev, BLACK);
+    line.play(Pos(11, 11));
+    checkBoth(line, extremeNet());
+
+    // A full horizontal run in the central group contains consecutive pairs
+    // regardless of parity. Check the actual pair from the ordered plan.
+    const auto       child = dump(*ev, BLACK);
+    const auto       plans = mix9svq::listTouchedOuterCells(22);
+    std::vector<int> middle;
+    for (int o : plans[11 * 22 + 11])
+        if (o / 24 >= 8 && o / 24 <= 15 && o % 24 >= 8 && o % 24 <= 15)
+            middle.push_back(o);
+    auto diff = [&](int o) {
+        return std::max<int>(child.mapConv[o][0], 0) - std::max<int>(parent.mapConv[o][0], 0);
+    };
+    int minimum = 0;
+    for (size_t i = 1; i < middle.size(); i += 2)
+        minimum = std::min(minimum, diff(middle[i - 1]) + diff(middle[i]));
+    assert(minimum == -65000);
+}
+
+void move_siblingAfterUndo_restoresParentRows()
+{
+    auto ev = makeEvaluator(wrapNet(), 15);
+    Line line(15, *ev);
+    line.play(Pos(7, 7));
+    line.play(Pos(0, 7));
+    ev->evaluateValue(line.board);
+    line.undo();
+    line.play(Pos(14, 14));
+    checkBoth(line, wrapNet());
+}
+
+void move_multiPlyFlush_preservesIntermediateVersions()
+{
+    auto ev = makeEvaluator(denseNet(), 15);
+    Line line(15, *ev);
+    for (Pos p : {Pos(0, 0), Pos(7, 7), Pos(14, 0), Pos(14, 14), Pos(7, 0)})
+        line.play(p);
+    ev->evaluateValue(line.board);
+    line.undo();
+    line.undo();
+    checkBoth(line, denseNet());
+}
+
+void evaluateValue_siblingAfterUndo_matchesUncachedHead()
+{
+    for (const auto *net : {&vqNet(), &denseNet()}) {
+        auto ev = makeEvaluator(*net, 15);
+        Line line(15, *ev);
+        line.play(Pos(7, 7));
+        line.play(Pos(0, 0));
+        checkBoth(line, *net);
+        line.undo();
+        line.play(Pos(14, 0));
+
+        for (Color side : {BLACK, WHITE}) {
+            if (side == WHITE)
+                line.play(Pos::PASS);
+            // A newly constructed evaluator has never populated a group.
+            auto fresh = makeEvaluator(*net, 15);
+            checkNode(line, *fresh, *net, false);
+            assert(dump(*ev, side).groupOutput == dump(*fresh, side).groupOutput);
+        }
+    }
+}
+
+void evaluatePolicy_afterPairedUpdates_matchesFreshReplay()
+{
+    for (const auto *net : {&wrapNet(), &denseNet()}) {
+        auto ev = makeEvaluator(*net, 15);
+        Line line(15, *ev);
+        for (Pos p : {Pos(0, 7), Pos(7, 7), Pos(14, 14)})
+            line.play(p);
+        checkBoth(line, *net, true);
+    }
+}
+
 }  // namespace
 
 void runMix9svqAccTests()
 {
+    RUN_TEST(move_emptyAndSingletonGroups_matchOracle);
+    RUN_TEST(move_oddGroupTail_preservesNextGroup);
+    RUN_TEST(move_pairedOutputs_wrapBeforeRelu);
+    RUN_TEST(move_pairSumExceedsInt16_matchesWideSum);
+    RUN_TEST(move_siblingAfterUndo_restoresParentRows);
+    RUN_TEST(move_multiPlyFlush_preservesIntermediateVersions);
+    RUN_TEST(evaluateValue_siblingAfterUndo_matchesUncachedHead);
+    RUN_TEST(evaluatePolicy_afterPairedUpdates_matchesFreshReplay);
     RUN_TEST(test_listTouchedOuterCells_centerStone_touches145Cells);
     RUN_TEST(test_listTouchedOuterCells_allCellsAndSizes_equalClippedApronUnion);
     RUN_TEST(test_accumulator_randomMoveUndoTree_stateAndOutputsMatchOracle);
@@ -912,4 +1066,10 @@ void runMix9svqAccTests()
     RUN_TEST(test_evaluateValue_passAndUndoPass_keepBothPerspectivesConsistent);
     RUN_TEST(test_accumulator_extremeDirectChannels_matchWideOracle);
     RUN_TEST(test_accumulator_denseMapping_matchesOracle);
+}
+
+std::unique_ptr<Evaluation::Evaluator> makeCacheEvaluator(int n, Rule rule)
+{
+    const auto &path = vqNet().path;
+    return std::make_unique<Evaluation::mix9svq::Evaluator>(n, rule, 0, path, path);
 }

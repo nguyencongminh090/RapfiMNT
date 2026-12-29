@@ -1,0 +1,52 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -20,4 +20,5 @@
+
+ #include "mixcommon.h"
++#include "../rows.h"
+
+ #include "../core/compressor.h"
+@@ -1035,4 +1036,9 @@
+     }
+
++    auto &counts = Perf15::local.side[Perf15::local.perspective];
++    ++counts.moves;
++    counts.points += plan.count;
++    int distance[40];
++
+     // Resolve and prefetch both mapping rows while updating the shape codes.
+     for (int i = 0; i < plan.count; ++i) {
+@@ -1050,4 +1056,14 @@
+         const auto   *oldFeat = w.mapping.rows[m][w.mapping.rowIndex(m, oldShape)];
+         const auto   *newFeat = w.mapping.rows[m][w.mapping.rowIndex(m, newShape)];
++        distance[i] = std::max(std::abs(point.cell % boardSize - x),
++                               std::abs(point.cell / boardSize - y));
++        assert(distance[i] >= 1 && distance[i] <= 5);
++        auto &bucket = counts.distance[distance[i]];
++        if (oldFeat == newFeat)
++            ++bucket.equal;
++        else
++            ++bucket.changed;
++        // Count pending scatters. Only an actual call below cancels one.
++        ++bucket.skipped;
+         multiPrefetch<sizeof(int16_t) * FeatureDim>(oldFeat);
+         multiPrefetch<sizeof(int16_t) * FeatureDim>(newFeat);
+@@ -1146,4 +1162,6 @@
+         }
+         accumulatePoint(slot, group, oldFeats, newFeats);
++        if (i >= 0)
++            --counts.distance[distance[i]].skipped;
+     }
+
+@@ -1454,4 +1472,5 @@
+
+     // Every move finishes its own pool. No pair or sibling has a deferred sum.
++    Perf15::local.perspective = self;
+     applyMoveCache(self, this->moveCache[self], *this->accumulator[self], *this->weight[self]);
+     auto [win, loss, draw] = this->accumulator[self]->evaluateValue(this->weight[self]->head);
+@@ -1466,4 +1485,5 @@
+     Color self = board.sideToMove();
+
++    Perf15::local.perspective = self;
+     applyMoveCache(self, this->moveCache[self], *this->accumulator[self], *this->weight[self]);
+     this->accumulator[self]->evaluatePolicy(this->weight[self]->head, policyBuffer);

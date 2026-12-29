@@ -20,6 +20,9 @@
 
 #include "../../core/types.h"
 #include "history.h"
+#ifdef AB_TUNING
+    #include "../searchconfig.h"
+#endif
 
 #include <array>
 #include <cmath>
@@ -97,6 +100,12 @@ inline constexpr float SEScale[RULE_NB] = {0.85f, 0.85f, 0.90f};
 
 inline constexpr int LMRExt1Bias[RULE_NB] = {22, 12, 20};
 inline constexpr int LMRExtGap[RULE_NB]   = {321, 278, 253};
+
+// An AB_TUNING build reads these four from SearchCfg.abTuning instead (TUNE-01).
+inline constexpr Depth PolicyReductionScale[RULE_NB] = {3.60f, 1.76f, 3.15f};
+inline constexpr Depth PolicyReductionBias[RULE_NB]  = {2.53f, 2.64f, 3.39f};
+inline constexpr int   PPBias[RULE_NB]               = {372, 363, 377};
+inline constexpr int   PPScale[RULE_NB]              = {48, 63, 62};
 
 /// Aspiration window delta. When prevDelta is zero, returns the initial aspiration
 /// window size. Otherwise returns the next expanded window size for the given prevDelta.
@@ -300,11 +309,16 @@ constexpr Depth complexityReduction(bool trivialMove, bool importantMove, bool d
 template <Rule R>
 constexpr Depth policyReduction(float scaledMoveScore)
 {
-    constexpr Depth PolicyReductionScale[RULE_NB] = {3.60f, 1.76f, 3.15f};
-    constexpr Depth PolicyReductionBias[RULE_NB]  = {2.53f, 2.64f, 3.39f};
-    constexpr Depth PolicyReductionMax[RULE_NB]   = {5.18f, 3.07f, 4.90f};
+    constexpr Depth PolicyReductionMax[RULE_NB] = {5.18f, 3.07f, 4.90f};
+#ifdef AB_TUNING
+    const Depth scale = SearchCfg.abTuning[R].policyReductionScale;
+    const Depth bias  = SearchCfg.abTuning[R].policyReductionBias;
+#else
+    constexpr Depth scale = PolicyReductionScale[R];
+    constexpr Depth bias  = PolicyReductionBias[R];
+#endif
 
-    Depth r = PolicyReductionBias[R] - PolicyReductionScale[R] * scaledMoveScore;
+    Depth r = bias - scale * scaledMoveScore;
     return std::min(std::max(r, 0.0f), PolicyReductionMax[R]);
 }
 
@@ -312,9 +326,11 @@ constexpr Depth policyReduction(float scaledMoveScore)
 template <Rule R>
 constexpr int policyPruningScore(Depth d)
 {
-    constexpr int PPBias[RULE_NB]  = {372, 363, 377};
-    constexpr int PPScale[RULE_NB] = {48, 63, 62};
+#ifdef AB_TUNING
+    return SearchCfg.abTuning[R].policyPruneBias - int(d * SearchCfg.abTuning[R].policyPruneScale);
+#else
     return PPBias[R] - int(d * PPScale[R]);
+#endif
 }
 
 /// Compute stat score of current move from history table.

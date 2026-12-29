@@ -1,0 +1,89 @@
+--- a/tests/mix9svq_acc_tests.cpp
++++ b/tests/mix9svq_acc_tests.cpp
+@@ -30,4 +30,5 @@
+ #include "../game/board.h"
+ #include "testutil.h"
++#include "../rows.h"
+
+ #include <algorithm>
+@@ -1037,8 +1038,80 @@
+ }
+
++void countRows_centerExcluded_countsOnlyLinePoints()
++{
++    auto net = makeNet(false, 109, 32768, 1);
++    auto ev  = makeEvaluator(*net, 15);
++    Line line(15, *ev);
++    line.play(Pos(7, 7));
++    Perf15::local = {};
++
++    ev->evaluateValue(line.board);
++
++    const auto &side = Perf15::local.side[WHITE];
++    assert(side.moves == 1 && side.points == 40);
++    assert(Perf15::local.side[BLACK].moves == 0);
++    assert(!side.distance[0].equal && !side.distance[0].changed);
++    for (int d = 1; d <= 5; ++d)
++        assert(side.distance[d].equal == 8 && !side.distance[d].changed);
++}
++
++void countRows_mixedRows_reconcilesPerRoot()
++{
++    auto net = makeNet(false, 109, 32768, 2);
++    auto ev  = makeEvaluator(*net, 15);
++    Line line(15, *ev);
++    const auto before = oracle(*net, 15, stonesOf(line.board, BLACK));
++    line.play(Pos(7, 7));
++    line.play(Pos::PASS);
++    const auto after = oracle(*net, 15, stonesOf(line.board, BLACK));
++    Perf15::local = {};
++
++    ev->evaluateValue(line.board);
++
++    const auto &side = Perf15::local.side[BLACK];
++    assert(side.moves == 1 && side.points == 40);
++    uint64_t equal = 0;
++    for (int d = 1; d <= 5; ++d) {
++        uint64_t expected = 0;
++        for (int i = 0; i < 225; ++i) {
++            if (std::max(std::abs(i % 15 - 7), std::abs(i / 15 - 7)) != d)
++                continue;
++            for (int j = 0; j < 4; ++j) {
++                auto a = before.shape[i][j], b = after.shape[i][j];
++                expected += a != b && net->row(j / 2, a) == net->row(j / 2, b);
++            }
++        }
++        const auto &bucket = side.distance[d];
++        assert(bucket.equal == expected && bucket.changed == 8 - expected);
++        assert(bucket.skipped == 0);
++        equal += expected;
++    }
++    assert(equal > 0 && equal < side.points);
++}
++
++void countRows_denseMapping_countsNoVqSkips()
++{
++    auto ev = makeEvaluator(denseNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(0, 0));
++    Perf15::local = {};
++
++    ev->evaluateValue(line.board);
++
++    const auto &side = Perf15::local.side[WHITE];
++    assert(side.moves == 1 && side.points == 15);
++    for (int d = 1; d <= 5; ++d) {
++        const auto &bucket = side.distance[d];
++        assert(!bucket.equal && bucket.changed == 3 && !bucket.skipped);
++    }
++}
++
+ }  // namespace
+
+ void runMix9svqAccTests()
+ {
++    RUN_TEST(countRows_centerExcluded_countsOnlyLinePoints);
++    RUN_TEST(countRows_mixedRows_reconcilesPerRoot);
++    RUN_TEST(countRows_denseMapping_countsNoVqSkips);
+     RUN_TEST(move_emptyAndSingletonGroups_matchOracle);
+     RUN_TEST(move_oddGroupTail_preservesNextGroup);

@@ -139,6 +139,11 @@ struct SearchOptions
     bool disableOpeningQuery = false;
     /// Enable background pondering after each search.
     bool pondering = false;
+    // PERF-17. The protocol normalizes MAX_MEMORY 0 to 350 MiB. Keep the
+    // original cap and subsequent HASH_SIZE separate from the effective TT.
+    size_t maxMemoryBytes     = 0;  // No MAX_MEMORY received.
+    size_t hashLimitKB        = SIZE_MAX;
+    size_t policyCacheEntries = 0;  // Capped AB grant, shared across workers.
     /// Enable time control information to terminate search.
     bool timeLimit = false;
 
@@ -154,6 +159,9 @@ struct SearchOptions
     Time     turnTime   = 0;
     Time     matchTime  = 0;
     Time     timeLeft   = 0;
+    // Forecast only. The manager already includes earned credits in TIME_LEFT.
+    Time     increment   = 0;
+    Time     gameBalance = 0;  // Fresh report for ordinary play, independent of timeLeft resets.
     uint64_t maxNodes   = 0;  // (0 means no limits)
     int      maxDepth   = 99;
     int      startDepth = 2;

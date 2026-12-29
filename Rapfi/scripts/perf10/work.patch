@@ -1,0 +1,307 @@
+--- a/command/benchmark.cpp
++++ b/command/benchmark.cpp
+@@ -157,5 +157,9 @@
+     Hash::XXHasher hasher(TTSizeMB);
+     int positionId = 0;
+-#ifndef PERF10_WORK
++#ifdef PERF10_WORK
++    Perf10::Thread *worker;
++    Search::Engine.main()->runTask([&](auto &) { worker = &Perf10::local; });
++    Search::Engine.waitForIdle();
++#else
+     int workerTid;
+     Search::Engine.main()->runTask([&](auto &) { workerTid = gettid(); });
+@@ -179,5 +183,5 @@
+
+ #ifdef PERF10_WORK
+-        Perf10::beginPosition();
++        Perf10::beginPosition(*worker);
+ #else
+         const auto empty = caller.read();
+@@ -205,5 +209,5 @@
+                   << int(root.value) << ' ' << root.pv[0].x() << ' ' << root.pv[0].y();
+ #ifdef PERF10_WORK
+-        Perf10::finishPosition(std::cout);
++        Perf10::finishPosition(std::cout, *worker);
+ #else
+         std::cout << (cache ? " cache " : " core ") << workerTid << ' ' << begin << ' ' << end
+--- a/search/ab/search.cpp
++++ b/search/ab/search.cpp
+@@ -17,4 +17,5 @@
+  */
+
++#include "../../work.h"
+ #include "../../core/hash.h"
+ #include "../../core/iohelper.h"
+@@ -1381,4 +1382,5 @@
+ #endif
+     thisThread->incrementNodes();
++    Perf10::Node node(&Perf10::Counts::main);
+
+     Color    self = board.sideToMove(), oppo = ~self;
+@@ -1493,4 +1495,5 @@
+         && (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER))) {
+         // Update move heuristics for ttMove
++        ++Perf10::current().ttCut;
+         histTracker.updateTTMoveStats(depth, ttMove, ttValue, beta);
+         return ttValue;
+@@ -1920,4 +1923,5 @@
+         [[maybe_unused]] HashKey childKey = board.zobristKeyAfter(move);
+         TT.prefetch(childKey ^ Vcn::hashXor(options, Vcn::childLevel(vcnLevel, vcnIsAttacker, move)));
++        Perf10::current().mainBlock += bool(oppo5);
+         board.move<Rule>(move);
+         assert(board.zobristKey() == childKey);
+@@ -2252,4 +2256,5 @@
+ #endif
+     thisThread->incrementNodes();
++    Perf10::Node node(&Perf10::Counts::attack);
+
+     Color self      = board.sideToMove();
+@@ -2319,6 +2324,8 @@
+         if (ttBound & BOUND_UPPER)
+             beta = std::min(beta, ttValue);
+-        if (alpha >= beta)
++        if (alpha >= beta) {
++            ++Perf10::current().ttCut;
+             return ttValue;
++        }
+     }
+
+@@ -2349,4 +2356,5 @@
+     // Stand pat. Return immediately if static value is at least beta
+     if (bestValue >= beta) {
++        ++Perf10::current().stand;
+         // Save static evaluation into transposition table
+         if (!ttHit)
+@@ -2439,4 +2447,5 @@
+
+         // Step 8. Make and search the move
++        Perf10::current().attackBlock += bool(board.p4Count(~self, A_FIVE));
+         board.move<Rule>(move);
+
+@@ -2534,2 +2543,3 @@
+     thisThread->incrementNodes();
++    Perf10::Node node(&Perf10::Counts::defence);
+
+@@ -2603,4 +2613,5 @@
+
+         // pre-make: see Step 14 of search()
++        ++Perf10::current().block;
+         TT.prefetch(board.zobristKeyAfter(move) ^ Vcn::hashXor(options, ss->vcnLevel));
+         board.move<Rule>(move);
+--- a/search/hashtable.cpp
++++ b/search/hashtable.cpp
+@@ -17,4 +17,5 @@
+  */
+
++#include "../work.h"
+ #include "hashtable.h"
+
+@@ -201,4 +202,5 @@
+                       int     ply)
+ {
++    ++Perf10::current().probes;
+     TTEntry *entry = firstEntry(hashKey);
+     uint32_t key32 = uint32_t(hashKey);
+@@ -209,4 +211,5 @@
+
+         if (tte.key() == key32) {
++            ++Perf10::current().hits;
+             // Update current entry's generation, as well as key32
+             entry[i].generation8 = generation;
+@@ -236,4 +239,5 @@
+                       int     ply)
+ {
++    ++Perf10::current().stores;
+     TTEntry *entry        = firstEntry(hashKey);
+     uint32_t newKey32     = uint32_t(hashKey);
+--- a/search/ab/history.cpp
++++ b/search/ab/history.cpp
+@@ -17,4 +17,5 @@
+  */
+
++#include "../../work.h"
+ #include "history.h"
+
+@@ -80,2 +81,3 @@
++    ++Perf10::current().updates;
+     entry << bonus;
+     bonuses[side][pos][type] = int16_t(entry.get() * weights[side][type] / WeightScale);
+--- a/game/board.cpp
++++ b/game/board.cpp
+@@ -17,4 +17,5 @@
+  */
+
++#include "../work.h"
+ #include "board.h"
+
+@@ -269,4 +270,5 @@
+ void Board::move(Pos pos)
+ {
++    ++Perf10::current().moves;
+     constexpr bool ComputeClassicalValue = (MT == MoveType::NORMAL || MT == MoveType::NO_EVALUATOR);
+     constexpr bool NotifyEvaluator = (MT == MoveType::NORMAL || MT == MoveType::EVALUATOR_ONLY);
+@@ -639,4 +641,5 @@
+ void Board::undo()
+ {
++    ++Perf10::current().undos;
+     constexpr bool NotifyEvaluator = (MT == MoveType::NORMAL || MT == MoveType::EVALUATOR_ONLY);
+
+--- a/eval/eval.cpp
++++ b/eval/eval.cpp
+@@ -17,4 +17,5 @@
+  */
+
++#include "../work.h"
+ #include "eval.h"
+
+@@ -250,5 +251,8 @@
+         if (classicalEval >= alpha - margin && classicalEval <= beta + margin)
+             return computeEvaluatorValue(board).value();
+-    }
++        ++Perf10::current().skips;
++    }
++    else
++        ++Perf10::current().classical;
+
+     return classicalEval;
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -17,4 +17,5 @@
+  */
+
++#include "../work.h"
+ #include "mix9svqnnue.h"
+
+@@ -1160,4 +1161,5 @@
+ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
+ {
++    ++Perf10::current().value;
+     const auto &valueSum = valueSumTable[currentVersion];
+     const auto &bucket   = head.buckets[getBucketIndex()];
+@@ -1259,4 +1261,6 @@
+         versionOuterIndexTable + currentVersion * outerBoardSize * outerBoardSize,
+         boardSize);
++    ++Perf10::current().policy;
++    Perf10::current().cells += count;
+     if (count == 0)
+         return;
+--- a/eval/mixcommon.h
++++ b/eval/mixcommon.h
+@@ -19,4 +19,5 @@
+ #pragma once
+
++#include "../work.h"
+ #include "../config.h"
+ #include "../core/compressor.h"
+@@ -694,6 +695,8 @@
+         }
+
+-        if (mc.oldColor == EMPTY)
++        if (mc.oldColor == EMPTY) {
++            Perf10::current().applied(side);
+             accumulator.move(weight, mc.newColor, mc.x, mc.y);
++        }
+         else
+             accumulator.undo();
+--- a/search/movepick.h
++++ b/search/movepick.h
+@@ -19,4 +19,5 @@
+ #pragma once
+
++#include "../work.h"
+ #include "../game/movegen.h"
+ #include "history.h"
+@@ -111,4 +112,5 @@
+     const Board       &board;
+     MoveHistoryScoring historyScoring;
++    Perf10::Stage      domain = Perf10::Root;
+     int8_t             stage;
+     Rule               rule;
+--- a/search/movepick.cpp
++++ b/search/movepick.cpp
+@@ -429,6 +429,9 @@
+     }
+
+-    if (useNormalizedPolicy)
++    Perf10::current().list[domain].generate(endMove - moves, useNormalizedPolicy && hasPolicy);
++    if (useNormalizedPolicy) {
++        ++Perf10::current().list[domain].sorts;
+         fastPartialSort(curMove, endMove, 0, ScoredMove::PolicyComparator {});
++    }
+ }
+
+@@ -491,4 +494,8 @@
+     ttmValid = ttmValid && board.isLegal(args.ttMove);
+
++    domain = stage == MAIN_TT ? Perf10::Main
++             : stage == DEFENDFIVE_TT ? Perf10::Five
++             : stage == DEFENDFOUR_TT ? Perf10::Four
++             : stage == DEFENDB4F3_TT ? Perf10::FourThree : Perf10::Qvcf;
+     stage += !ttmValid;
+     ttMove = ttmValid ? args.ttMove : Pos::NONE;
+@@ -535,4 +542,8 @@
+     ttmValid = ttmValid && board.isLegal(args.ttMove);
+
++    domain = stage == MAIN_TT ? Perf10::Main
++             : stage == DEFENDFIVE_TT ? Perf10::Five
++             : stage == DEFENDFOUR_TT ? Perf10::Four
++             : stage == DEFENDB4F3_TT ? Perf10::FourThree : Perf10::Qvcf;
+     stage += !ttmValid;
+     ttMove = ttmValid ? args.ttMove : Pos::NONE;
+@@ -579,5 +590,7 @@
+         }
+ #endif
++        ++Perf10::current().list[domain].examined;
+         if (accepted) {
++            ++Perf10::current().list[domain].picks;
+             lastMove = curMove;
+             return *curMove++;
+@@ -857,4 +870,8 @@
+ void MovePicker::scoreAndSortMoves()
+ {
++    auto &list = Perf10::current().list[domain];
++    list.generate(endMove - curMove, true,
++                  !useNormalizedPolicy && (ExtraFlags & MAIN_HISTORY) && historyScoring.mainHistory);
++    ++list.sorts;
+     if (useNormalizedPolicy) {
+         scoreAllMoves<POLICY>();
+@@ -880,5 +897,8 @@
+     case DEFENDFOUR_TT:
+     case DEFENDB4F3_TT:
+-    case QVCF_TT: ++stage; return ttMove;
++    case QVCF_TT:
++        ++Perf10::current().list[domain].tt;
++        ++stage;
++        return ttMove;
+
+     case MAIN_PASS:
+@@ -895,4 +915,5 @@
+
+     case MAIN_MOVES:
++        domain = Perf10::Main;
+         assert(!board.p4Count(~board.sideToMove(), A_FIVE));
+         assert(!board.p4Count(~board.sideToMove(), B_FLEX4));
+@@ -909,1 +930,2 @@
+-            curMove = evaluator ? generateEvaluatorMain(evaluator) : generateClassicalMain();
++            curMove = evaluator ? generateEvaluatorMain(evaluator) : generateClassicalMain();
++            Perf10::current().list[domain].generate(endMove - moves, true, historyScoring.mainHistory);
+@@ -956,4 +978,6 @@
+         curMove = moves;
+         endMove = !ttMove ? generate<DEFEND_FIVE>(board, moves) : moves;
++        if (!ttMove)
++            Perf10::current().list[domain].generate(endMove - moves, false);
+         if (useNormalizedPolicy)
+             markFirstMoveOneHot(curMove, endMove);
+@@ -1005,4 +1029,5 @@
+         }
+
++        Perf10::current().list[domain].generate(endMove - moves, endMove - moves > 1);
+         // PERF-05: ~75% of QVCF lists have 0 or 1 move; no QVCF caller reads curMoveScore().
+         // Under POLICY_TRAINING, keep scoring singletons when an active trace session exists.
+@@ -1013,4 +1038,5 @@
+ #endif
+         ) {
++            ++Perf10::current().list[domain].sorts;
+             scoreAllMoves<CLASSICAL_ONLY>();
+             fastPartialSort(curMove, endMove, 0, ScoredMove::ScoreComparator {});

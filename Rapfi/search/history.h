@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "../core/platform.h"
 #include "../core/pos.h"
 #include "../core/types.h"
 
@@ -108,7 +109,8 @@ enum MoveHistoryType { HIST_ATTACK, HIST_QUIET, MAIN_HIST_TYPE_NB };
 class MainHistory
 {
     static constexpr int WeightScale = 256 * 256;
-    using Continuations              = HistTable<int16_t, 10692, 2, SIDE_NB, MAX_MOVES, MAX_MOVES>;
+    static constexpr int HistoryRange = 10692;
+    using Continuations = HistTable<int16_t, HistoryRange, 2, SIDE_NB, MAX_MOVES, MAX_MOVES>;
 
 public:
     struct Rows
@@ -130,11 +132,39 @@ public:
         return bonuses[side][pos][type] + continuation * weights[side][type] / WeightScale;
     }
 
+#ifdef USE_AVX512
+    /// Sixteen consecutive cells within a MAX_BOARD_SIZE-wide history row.
+    __m512i orderingBonuses(Color side, Pos first, Rows rows, __mmask16 attacks) const
+    {
+        static_assert(HIST_ATTACK == 0 && HIST_QUIET == 1 && MAIN_HIST_TYPE_NB == 2);
+        static_assert(2 * HistoryRange <= INT16_MAX);
+        static_assert(WeightScale == 65536 && sizeof(Continuations::Entry) == sizeof(int16_t));
+        assert(first.isInBoard(MAX_BOARD_SIZE, MAX_BOARD_SIZE) && first.x() + 16 <= MAX_BOARD_SIZE);
+        const auto pair   = _mm512_loadu_si512(bonuses[side][first]);
+        const auto main   = _mm512_mask_slli_epi32(pair, attacks, pair, 16);
+        const auto weight = _mm512_mask_blend_epi32(attacks,
+                                                    _mm512_set1_epi32(weights[side][HIST_QUIET]),
+                                                    _mm512_set1_epi32(weights[side][HIST_ATTACK]));
+        const auto read   = [idx = first.moveIndex()](const auto *row) {
+            return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + idx));
+        };
+        // Two entries bounded by 10692 fit in a signed word. Scale their sum once,
+        // rounding negative products towards zero just like integer division.
+        const auto sum     = _mm256_add_epi16(read(rows.reply), read(rows.followUp));
+        const auto product = _mm512_mullo_epi32(_mm512_cvtepi16_epi32(sum), weight);
+        const auto rounded = _mm512_mask_add_epi32(product,
+                                                   _mm512_movepi32_mask(product),
+                                                   product,
+                                                   _mm512_set1_epi32(WeightScale - 1));
+        return _mm512_add_epi32(_mm512_srai_epi32(main, 16), _mm512_srai_epi32(rounded, 16));
+    }
+#endif
+
 private:
     // One graded reply table for each of the two preceding plies.
     Continuations continuations;
 
-    HistTable<int16_t, 10692, SIDE_NB, FULL_BOARD_CELL_COUNT, MAIN_HIST_TYPE_NB> raw;
+    HistTable<int16_t, HistoryRange, SIDE_NB, FULL_BOARD_CELL_COUNT, MAIN_HIST_TYPE_NB> raw;
     int16_t bonuses[SIDE_NB][FULL_BOARD_CELL_COUNT][MAIN_HIST_TYPE_NB];
     int     weights[SIDE_NB][MAIN_HIST_TYPE_NB];
 };

@@ -1,0 +1,40 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -1086,7 +1086,5 @@
+         for (int b = 0; b < ConvSumBatches; ++b)
+             acc[b] = I32LS::load(oldGroup.data() + b * ValueBatch::RegWidth);
+-        for (int i = start; i < end; ++i) {
+-            const int o      = plan.outputs[i];
+-            const int oldRow = outer[o];
++        auto update = [&](int i, int o, int oldRow, auto &partial) {
+             const int newRow = firstRow + i;
+             outer[o]         = uint16_t(newRow);
+@@ -1100,7 +1098,26 @@
+                                        I16Op::max(oldF, I16Op::setzero()));
+                 auto [lo, hi]  = Convert<int16_t, int32_t>::convert(diff);
+-                acc[2 * b]     = I32Op::add(acc[2 * b], lo);
+-                acc[2 * b + 1] = I32Op::add(acc[2 * b + 1], hi);
++                partial[2 * b]     = I32Op::add(partial[2 * b], lo);
++                partial[2 * b + 1] = I32Op::add(partial[2 * b + 1], hi);
+             }
++        };
++        int i = start;
++        if constexpr (IT == simd::AVX512) {
++            // Resolve both parent rows before writing either index. The first
++            // chain includes the parent sum, the second only widened deltas.
++            I32Op::R other[ConvSumBatches] {};
++            for (; i + 1 < end; i += 2) {
++                const int a = plan.outputs[i], b = plan.outputs[i + 1];
++                const int rowA = outer[a], rowB = outer[b];
++                update(i, a, rowA, acc);
++                update(i + 1, b, rowB, other);
++            }
++            for (int b = 0; b < ConvSumBatches; ++b)
++                acc[b] = I32Op::add(acc[b], other[b]);
++        }
++        // The last unpaired output, or the entire group on narrower targets.
++        for (; i < end; ++i) {
++            const int o = plan.outputs[i];
++            update(i, o, outer[o], acc);
+         }
+         for (int b = 0; b < ConvSumBatches; ++b)

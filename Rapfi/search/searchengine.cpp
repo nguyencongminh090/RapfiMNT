@@ -1,6 +1,7 @@
 /*
  *  Rapfi, a Gomoku/Renju playing engine supporting piskvork protocol.
  *  Copyright (C) 2022  Rapfi developers
+ *  Modified 2026-12-28 for SEARCH-24 (legal replies at lost roots).
  *
  *  This program is free software: you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
@@ -100,11 +101,14 @@ void generateRootMoves(SearchThread &th)
         addMoveToRootMoves(m);
     }
 
-    // If all legal moves are blocked, we select all candidate moves as root moves
+    // If the picker left no unblocked move, try the remaining legal candidates.
     if (th.rootMoves.empty() && th.options().blockMoves.size() > 0) {
         std::unordered_set<Pos> cands;
         FOR_EVERY_CAND_POS(th.board, pos)
         {
+            if (th.options().rule == RENJU && th.board->sideToMove() == BLACK
+                && th.board->checkForbiddenPoint(pos))
+                continue;
             cands.insert(pos);
         }
 
@@ -193,6 +197,7 @@ DatabaseSearchParams DatabaseSearchParams::captureFromConfig()
 
 void SearchContext::reset(const SearchOptions &opts, bool ponder)
 {
+    playOrigin.reset();
     options                  = opts;
     inPonder                 = ponder;
     callsCnt                 = 0;
@@ -287,12 +292,12 @@ void SearchEngine::setNumThreads(size_t numThreads)
     }
 }
 
-void SearchEngine::setupSearcher(std::unique_ptr<Searcher> newSearcher)
+void SearchEngine::setupSearcher(std::unique_ptr<Searcher> newSearcher, bool inheritMemoryLimit)
 {
     waitForIdle();
 
     size_t memLimitKB = 0;
-    if (searcher())
+    if (inheritMemoryLimit && searcher())
         memLimitKB = searcher()->getMemoryLimit();
 
     assert(newSearcher);
@@ -341,7 +346,8 @@ Board &SearchEngine::prepareTraceBoard(const Board &position, const SearchOption
 void SearchEngine::startThinking(const Board          &board,
                                  const SearchOptions  &options,
                                  bool                  inPonder,
-                                 std::function<void()> onStop)
+                                 std::function<void()> onStop,
+                                 std::optional<Time> playOrigin)
 {
     assert(size() > 0);
     assert(searcher());
@@ -352,6 +358,9 @@ void SearchEngine::startThinking(const Board          &board,
 
     // Reset the search context and clean up main thread state
     ctx.reset(options, inPonder);
+    if (playOrigin && !inPonder && options.timeLimit && !options.maxNodes
+        && !options.vcnMode.enabled() && dynamic_cast<AB::ABSearcher *>(searcher()))
+        ctx.playOrigin = playOrigin;
     main()->clear();
 
     // Clone the input board to main thread and update evaluator
@@ -417,16 +426,31 @@ bool SearchEngine::tryTrivialBestmove(SearchThread &main)
             return true;
         }
 
-        // Return the first empty position if we might find a forced forbidden
-        // point mate in Renju, or all legal points have been blocked.
+        // A forced block may itself be forbidden. Prefer a legal reply even in a lost game.
+        const bool renjuBlack = opts.rule == RENJU && main.board->sideToMove() == BLACK;
+        Pos        firstEmpty = Pos::NONE;
+        Pos        reply      = Pos::NONE;
         FOR_EVERY_EMPTY_POS(main.board, pos)
         {
-            ctx.bestMove = pos;
-            ctx.printer.printBestmoveWithoutSearch(main, pos, mated_in(0), 0, nullptr);
-            return true;
+            if (!firstEmpty)
+                firstEmpty = pos;
+            if (renjuBlack && main.board->checkForbiddenPoint(pos))
+                continue;
+            if (!reply)
+                reply = pos;
+            if (std::find(opts.blockMoves.begin(), opts.blockMoves.end(), pos)
+                == opts.blockMoves.end()) {
+                reply = pos;
+                break;
+            }
         }
 
-        return true;  // abnormal case: GUI might have a bug
+        // Preserve the protocol fallback if every empty square is forbidden.
+        if (firstEmpty) {
+            ctx.bestMove = reply ? reply : firstEmpty;
+            ctx.printer.printBestmoveWithoutSearch(main, ctx.bestMove, mated_in(0), 0, nullptr);
+        }
+        return true;
     }
     // If we are winning, return directly. The winning square can be absent
     // from the root move list (e.g. filtered by blockMoves), in which case
@@ -479,7 +503,7 @@ void SearchEngine::runSearch(SearchThread &main)
     ctx.timectl.init(ctx.options.turnTime,
                      ctx.options.matchTime,
                      ctx.options.timeLeft,
-                     {main.board->ply(), main.board->movesLeft()});
+                     {main.board->ply(), main.board->movesLeft()}, ctx.playOrigin);
 
     // Run the algorithm's main search routine and finalize its result
     if (const RootMove *finalMove = searcher()->searchMain(main))

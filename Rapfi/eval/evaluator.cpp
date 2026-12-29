@@ -94,6 +94,19 @@ void PolicyBuffer::setComputeFlagForAllCandidateCell(const Board &board, bool en
 
 #ifdef USE_AVX512
 
+bool PolicyBuffer::setCandidateFlags(const Bitboard &candidates)
+{
+    static_assert(sizeof(bool) == 1 && MAX_BOARD_SIZE < 32);
+    const auto columns = (1u << boardWidth) - 1;
+    uint32_t   any     = 0;
+    for (int y = 0, offset = 0; offset < bufferSize; ++y, offset += boardWidth) {
+        const auto bits = candidates.row(y) & columns;
+        any |= bits;
+        _mm512_mask_storeu_epi8(computeFlag + offset, columns, _mm512_maskz_set1_epi8(bits, 1));
+    }
+    return any != 0;
+}
+
 /// 2^(i/32)
 alignas(64) static constexpr double Exp2Table[32] = {
     0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,

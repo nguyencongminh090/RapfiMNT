@@ -1,0 +1,106 @@
+--- a/command/benchmark.cpp
++++ b/command/benchmark.cpp
+@@ -29,4 +29,10 @@
+ #include "command.h"
+
++#ifdef PERF11_WORK
++#include "../work.h"
++#else
++#include "../window.h"
++#endif
++#include <fstream>
+ #include <iostream>
+ #include <memory>
+@@ -43,4 +49,5 @@
+     int         searchDepth;
+     std::string positionString;
++    std::string id = {};
+ };
+
+@@ -108,4 +115,21 @@
+     EngineState            backupState = saveEngineStateForBenckmark();
+
++    // The separate book run skips Move Bench. Normal BENCH (including PGO training)
++    // always uses the original ten entries in both loops.
++    const char *book = std::getenv("PERF11_BOOK");
++    std::vector<BenchEntry> extra;
++    if (book) {
++        std::ifstream in(book);
++        int rule;
++        std::string id, moves;
++        while (in >> id >> rule >> moves) {
++            if (rule < 0 || rule >= RULE_NB)
++                throw std::runtime_error("bad rule");
++            extra.push_back({Rule(rule), 15, 16, moves, id});
++        }
++        if (!in.eof() || extra.size() != 144)
++            throw std::runtime_error("bad PERF11_BOOK");
++    }
++
+     // Benchmark for Board::move() and Board::undo()
+     MESSAGEL("==========Move Bench==========");
+@@ -113,5 +137,5 @@
+     size_t moveCount       = 0;
+     size_t testNumPerEntry = TotalMoveTestNum / benchSet.size();
+-    for (const auto &benchEntry : benchSet) {
++    if (!book) for (const auto &benchEntry : benchSet) {
+         board = std::make_unique<Board>(benchEntry.boardSize, CandRange);
+         board->newGame(benchEntry.rule);
+@@ -151,6 +175,18 @@
+
+     Hash::XXHasher hasher(TTSizeMB);
++    int index = 0;
++#ifdef PERF11_WORK
++    Perf11::Counts *counts;
++    Search::Engine.main()->runTask([&](auto &) { counts = &Perf11::local; });
++#else
++    int tid;
++    Search::Engine.main()->runTask([&](auto &) { tid = gettid(); });
++#endif
++    Search::Engine.waitForIdle();
++#ifndef PERF11_WORK
++    Perf10::Group worker(tid, false);
++#endif
+
+-    for (const auto &benchEntry : benchSet) {
++    for (const auto &benchEntry : book ? extra : benchSet) {
+         board = std::make_unique<Board>(benchEntry.boardSize, CandRange);
+         board->newGame(benchEntry.rule);
+@@ -165,8 +201,18 @@
+         Search::Engine.clear(true);
+
++#ifdef PERF11_WORK
++        *counts = {};
++#else
++        const auto before = worker.read();
++        const auto begin  = Perf10::timestamp();
++#endif
+         Time startTime = now();
+         Search::Engine.startThinking(*board, options, true);
+         Search::Engine.waitForIdle();
+         Time endTime = now();
++#ifndef PERF11_WORK
++        const auto end = Perf10::timestamp();
++        const auto pmu = Perf10::delta(before, worker.read());
++#endif
+
+         duration += endTime - startTime;
+@@ -174,4 +220,18 @@
+         size_t nodes = Search::Engine.nodesSearched();
+         searchNodes += nodes;
++        const auto &root = Search::Engine.main()->rootMoves[0];
++        std::cout << "P11 " << (book ? benchEntry.id : std::to_string(++index)) << ' '
++                  << int(benchEntry.rule) << ' ' << board->size() << ' ' << options.maxDepth
++                  << ' ' << benchEntry.positionString << ' ' << nodes << ' ' << int(root.value)
++                  << ' ' << root.pv[0].x() << ' ' << root.pv[0].y();
++#ifdef PERF11_WORK
++        std::cout << " work " << counts->moves << ' ' << counts->values << ' ' << counts->hits;
++        for (int i = 0; i < 65; ++i)
++            std::cout << (i ? ',' : ' ') << counts->lengths[i];
++#else
++        std::cout << " core " << tid << ' ' << begin << ' ' << end << ' ' << pmu.cycles
++                  << ' ' << pmu.second << ' ' << pmu.third << ' ' << pmu.fourth;
++#endif
++        std::cout << std::endl;
+
+         // Hash from nodes searched

@@ -1,0 +1,226 @@
+--- a/command/gomocup.cpp
++++ b/command/gomocup.cpp
+@@ -168,6 +168,32 @@
+         // must then see the flag false and wait on protocolMutex, not drop
+         // that command as "received while thinking" (CMD-01).
+         thinking = false;
++        {
++            const auto &t = Search::trace28;
++            int         active = 0;
++            for (const auto &th : Search::Engine)
++                active += th->numNodes > 0;
++            const auto at = [&t](int64_t stamp) { return stamp ? stamp - t.received : -1; };
++            MESSAGEL("SEARCH28 {\"setup\": " << at(t.setup) << ", \"dispatch\": " << at(t.dispatch)
++                                            << ", \"first\": " << at(t.first)
++                                            << ", \"last\": " << at(t.last) << ", \"stop\": "
++                                            << at(t.stop) << ", \"cause\": " << t.cause
++                                            << ", \"main_end\": " << at(t.mainEnd)
++                                            << ", \"idle\": " << at(t.idle) << ", \"output\": "
++                                            << at(Search::Trace28::us())
++                                            << ", \"max\": " << Search::Engine.ctx.timectl.maximum()
++                                            << ", \"nodes\": " << Search::Engine.nodesSearched()
++                                            << ", \"main_nodes\": " << Search::Engine.main()->numNodes
++                                            << ", \"active\": " << active
++                                            << ", \"checks\": " << t.checks
++                                            << ", \"eligible\": " << t.eligible
++                                            << ", \"dominant\": " << t.dominant
++                                            << ", \"dominant_main\": " << t.dominantMain
++                                            << ", \"share\": " << t.share
++                                            << ", \"share_main\": " << t.shareMain
++                                            << ", \"prepare_ns\": " << t.prepareNs
++                                            << ", \"share_ns\": " << t.shareNs << "}");
++        }
+         sendActionAndUpdateBoard(Search::Engine.ctx.resultAction, Search::Engine.ctx.bestMove);
+ 
+         // Subtract used match time
+@@ -1114,6 +1140,8 @@
+     // Timestamp the command token, before waiting for arguments, BOARD rows
+     // (including DONE), or the previous move's callback to release the lock.
+     const Time received = cmd == "BEGIN" || cmd == "TURN" || cmd == "BOARD" ? now() : 0;
++    if (received)
++        Search::trace28.received = Search::Trace28::us();
+ 
+     auto CheckBoardOK = [&](auto f) {
+         if (!board)
+--- a/search/searchengine.h
++++ b/search/searchengine.h
+@@ -25,6 +25,7 @@
+ #include "timecontrol.h"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <functional>
+ #include <memory>
+ #include <optional>
+@@ -51,6 +52,39 @@
+ class SearchThread;  // forward declaration
+ class SearchEngine;  // forward declaration
+ 
++/// SEARCH-28 diagnostics: microseconds of one request, and what the stop rule saw.
++struct Trace28
++{
++    static int64_t ns()
++    {
++        return std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1);
++    }
++    static int64_t us() { return ns() / 1000; }
++
++    std::atomic<int64_t> received {0}, setup {0}, dispatch {0}, first {0}, last {0}, stop {0};
++    std::atomic<int64_t> mainEnd {0}, idle {0}, prepareNs {0}, shareNs {0};
++    std::atomic<int>     cause {0}, checks {0}, eligible {0}, dominant {0}, dominantMain {0};
++    double               share = 0, shareMain = 0;
++
++    void reset()
++    {
++        for (auto *t : {&setup, &dispatch, &first, &last, &stop, &mainEnd, &idle, &prepareNs, &shareNs})
++            *t = 0;
++        for (auto *n : {&cause, &checks, &eligible, &dominant, &dominantMain})
++            *n = 0;
++        share = shareMain = 0;
++        setup             = us();
++    }
++    /// 1 soft limit, 2 hard limit, 3 mate or single root move, 4 STOP or another command.
++    void stopped(int why)
++    {
++        int64_t none = 0;
++        if (stop.compare_exchange_strong(none, us()))
++            cause = why;
++    }
++};
++inline Trace28 trace28;
++
+ /// Generate the root move list for the main search thread from its current board
+ /// and options. Normally applies block-move filtering, balance2 pair expansion and
+ /// root symmetry filtering; when options.rootMovesWhitelist is non-empty that list
+@@ -218,7 +252,11 @@
+     /// Replace the main worker board for an idle diagnostic, discarding the search checkpoint.
+     Board &prepareTraceBoard(const Board &position, const SearchOptions &options);
+     /// Notify all threads to stop thinking immediately.
+-    void stopThinking() { stopReason.store(StopReason::Interrupted, std::memory_order_relaxed); }
++    void stopThinking(int why = 4)
++    {
++        trace28.stopped(why);
++        stopReason.store(StopReason::Interrupted, std::memory_order_relaxed);
++    }
+     /// End a completed alpha-beta iteration at its soft time limit (main worker only).
+     void stopAfterIteration();
+     /// Clear all threads state, searcher state and engine state for a new game.
+--- a/search/searchengine.cpp
++++ b/search/searchengine.cpp
+@@ -230,7 +230,7 @@
+     if (options.maxNodes && engine->nodesSearched() >= options.maxNodes
+         || options.timeLimit && engine->searcher()->checkTimeupCondition(timectl)) {
+         markPonderingAvailable();
+-        engine->stopThinking();
++        engine->stopThinking(2);
+     }
+ }
+ 
+@@ -355,6 +355,7 @@
+     // If we are already thinking, wait for it first
+     waitForIdle();
+     stopReason.store(StopReason::Running, std::memory_order_relaxed);
++    trace28.reset();
+ 
+     // Reset the search context and clean up main thread state
+     ctx.reset(options, inPonder);
+@@ -514,6 +515,7 @@
+ 
+ void SearchEngine::stopAfterIteration()
+ {
++    trace28.stopped(1);
+     if (size() != 1) {
+         stopThinking();
+         return;
+--- a/search/ab/search.cpp
++++ b/search/ab/search.cpp
+@@ -551,7 +551,9 @@
+ 
+     // A one-pass block is too shallow for the node share to matter.
+     sd.poolNodeShare = th.engine.size() > 1 && ctx.timectl.isPlanned() && !sd.onePassBlock;
++    const int64_t before = Trace28::ns();
+     preparePvNodeCounters(th);
++    trace28.prepareNs = Trace28::ns() - before;
+ 
+     // The table depends on the thread count, which can change without a clear().
+     // Other threads are idle until runOnAllThreads() below.
+@@ -561,11 +563,13 @@
+     TT.incGeneration();
+ 
+     ctx.printer.printSearchStarts(th, ctx.timectl);
++    trace28.dispatch         = Trace28::us();
+     SearchThread *bestThread = &th;
+     if (sd.onePassBlock && th.engine.size() > 1) {
+         // SEARCH-28: only the main loop is capped. Other workers would search on and delay the
+         // reply, and a worker that holds just a copy of the root has no result to vote with.
+         search(th);
++        trace28.idle = Trace28::us();
+         // The pass ends at its cap or at the soft limit. Stop the pool in both cases, as every
+         // other timed pool search does, so the next root's setup does not depend on timing.
+         th.engine.stopAfterIteration();
+@@ -573,6 +577,7 @@
+     else {
+         // Starts worker threads, then starts main thread
+         th.engine.runOnAllThreads([this](SearchThread &t) { search(t); }, true);
++        trace28.idle = Trace28::us();
+ 
+         // Select best thread according to eval and completed depth when needed
+         if (opts.multiPV == 1 && !SkillMovePicker(opts.strengthLevel).enabled()
+@@ -746,6 +751,11 @@
+         // If search is complete, update completed depth.
+         if (!th.engine.isTerminating()) {
+             sd.completedDepth = sd.rootDepth;
++            if (mainThread) {
++                trace28.last  = Trace28::us();
++                int64_t start = 0;
++                trace28.first.compare_exchange_strong(start, trace28.last);
++            }
+         }
+ 
+         // Update the best eval and best move.
+@@ -768,14 +778,14 @@
+         // Stop thinking if we are not in analysis mode, inPonder mode, or random move mode
+         if (!options.isAnalysisMode() && !ctx.inPonder && !rmp.enabled()) {
+             if (isMate && elapsedPlies(depth, firstMateDepth) >= SearchCfg.numIterationAfterMate)
+-                th.engine.stopThinking();
++                th.engine.stopThinking(3);
+             // (Not in VCN: a forced root move, e.g. a block, says nothing about whether the
+             // attack still wins, and stopping early can hide it.)
+             else if (sd.singularRoot && !options.vcnMode.enabled()
+                      && elapsedPlies(depth, firstSingularDepth)
+                             >= SearchCfg.numIterationAfterSingularRoot) {
+                 ctx.markPonderingAvailable();
+-                th.engine.stopThinking();
++                th.engine.stopThinking(3);
+             }
+         }
+ 
+@@ -792,7 +802,20 @@
+             }
+ 
+             const int       stablePlies = elapsedPlies(depth, lastMoveChangeDepth);
++            const int64_t   before      = Trace28::ns();
+             const NodeShare nodes       = leaderShare(*mainThread);
++            trace28.shareNs += Trace28::ns() - before;
++            {
++                const double leader = double(th.rootMoves.front().numNodes);
++                const double total  = double(th.numNodes.load(std::memory_order_relaxed));
++                const bool   mature = sd.rootDepth >= 6 && stablePlies >= 4;
++                trace28.share       = nodes.total ? double(nodes.leader) / nodes.total : 0;
++                trace28.shareMain   = total ? leader / total : 0;
++                trace28.checks++;
++                trace28.eligible += mature;
++                trace28.dominant += mature && trace28.share > 0.88;
++                trace28.dominantMain += mature && trace28.shareMain > 0.88;
++            }
+ 
+             // Stop the search if exceeds time limit (do not stop in inPonder mode)
+             if (ctx.timectl.checkStop({sd.rootDepth,
+@@ -829,6 +852,7 @@
+ 
+     if (!mainThread)
+         return;
++    trace28.mainEnd = Trace28::us();
+ 
+     // Save time adjustment information for next search
+     if (!sd.onePassBlock || sd.completedDepth) {

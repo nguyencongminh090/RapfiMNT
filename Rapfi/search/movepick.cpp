@@ -18,23 +18,26 @@
 
 #include "movepick.h"
 
-#include "movesort.h"
-
 #include "../eval/classicalpolicy.h"
 #include "../eval/evaluator.h"
 #include "../eval/scoretables.h"
 #include "../game/board.h"
 #include "../game/movegen.h"
+#include "compact.h"
+#include "movesort.h"
 #include "searchthread.h"
 
 #include <algorithm>
 #include <array>
-#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <new>
 
 #ifdef USE_AVX512
+    #include "../game/linebatch.h"
+
     #include <immintrin.h>
 #endif
 
@@ -57,9 +60,7 @@ enum Stages {
     DEFENDB4F3_MOVES,
     QVCF_TT,
     QVCF_MOVES,
-    MAIN_PICK2,
     MAIN_REMAINDER,
-    MAIN_REMAINDER_2,
     ALLMOVES,
 };
 
@@ -88,68 +89,42 @@ void markFirstMoveOneHot(ScoredMove *curMove, ScoredMove *endMove)
         m->policy = m == curMove ? 1.0f : 0.0f;
 }
 
-/// Find the best move in [begin, end) excluding `excluded` under ScoreComparator when the list
-/// is in strictly ascending `pos` order (first equal score wins). Requires end - begin >= 2.
-ScoredMove *pickBestExcluding(ScoredMove *begin, ScoredMove *end, const ScoredMove *excluded)
+/// Candidates in a MAIN list are unique and in ascending Pos order. A key
+/// below the previous one excludes the whole prefix, including ties already
+/// consumed by TT or forbidden-move filtering. Leave generation order intact.
+ScoredMove *pickNextMain(ScoredMove *begin, ScoredMove *end, const ScoredMove *previous)
 {
-    const size_t n       = size_t(end - begin);
-    const size_t exclIdx = size_t(excluded - begin);
-    assert(n >= 2 && exclIdx < n && n <= MAX_MOVES);
-
+    const int n = int(end - begin);
+    assert(n >= 16 && n <= MAX_MOVES && previous >= begin && previous < end);
+    const int bound = int(previous->score) * 65536 + (65535 - int(previous - begin));
 #ifdef USE_AVX512
-    // Pack each move as signed int32 `(int32_t(score) << 16) | (65535 - idx)`.
-    // Since idx < MAX_MOVES (485), 65535 - idx >= 65051 > 0, so every real key is strictly
-    // greater than INT32_MIN, higher score wins, and ties break to smaller idx (smaller pos).
-    const __m512i evenIdx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14,
-                                              16, 18, 20, 22, 24, 26, 28, 30);
-    const __m512i hiMask  = _mm512_set1_epi32(int32_t(0xFFFF0000u));
-    const __m512i minKey  = _mm512_set1_epi32(std::numeric_limits<int32_t>::min());
-    const __m512i step16  = _mm512_set1_epi32(16);
-    const __m512i exclInv = _mm512_set1_epi32(65535 - int32_t(exclIdx));
-    __m512i       invIdx  = _mm512_setr_epi32(65535, 65534, 65533, 65532, 65531, 65530, 65529, 65528,
-                                              65527, 65526, 65525, 65524, 65523, 65522, 65521, 65520);
-    __m512i       bestVec = minKey;
-
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        __m512i  v0     = _mm512_loadu_si512(begin + i);
-        __m512i  v1     = _mm512_loadu_si512(begin + i + 8);
-        __m512i  packed = _mm512_permutex2var_epi32(v0, evenIdx, v1);
-        __m512i  keys   = _mm512_or_si512(_mm512_and_si512(packed, hiMask), invIdx);
-        __mmask16 isExcl = _mm512_cmpeq_epi32_mask(invIdx, exclInv);
-        keys            = _mm512_mask_mov_epi32(keys, isExcl, minKey);
-        bestVec         = _mm512_max_epi32(bestVec, keys);
-        invIdx          = _mm512_sub_epi32(invIdx, step16);
+    const auto even  = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const auto lanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    auto       best  = _mm512_set1_epi32(INT_MIN);
+    // Overlap the last two blocks if n is not divisible by 16. Max is idempotent.
+    for (int i = n; i > 0;) {
+        i                   = std::max(0, i - 16);
+        const auto packed   = _mm512_permutex2var_epi32(_mm512_loadu_si512(begin + i),
+                                                      even,
+                                                      _mm512_loadu_si512(begin + i + 8));
+        const auto inv      = _mm512_sub_epi32(_mm512_set1_epi32(65535 - i), lanes);
+        const auto keys     = _mm512_mask_mov_epi16(packed, 0x55555555, inv);
+        const auto eligible = _mm512_cmplt_epi32_mask(keys, _mm512_set1_epi32(bound));
+        best                = _mm512_mask_max_epi32(best, eligible, best, keys);
     }
-
-    int32_t bestKey = _mm512_reduce_max_epi32(bestVec);
-    for (; i < n; i++) {
-        if (i == exclIdx)
-            continue;
-        const int32_t k = (int32_t(begin[i].score) << 16) | (65535 - int32_t(i));
-        if (k > bestKey)
-            bestKey = k;
-    }
-    const size_t bestIdx = 65535u - uint32_t(bestKey & 0xFFFFu);
-    assert(bestIdx < n && bestIdx != exclIdx);
-    return begin + bestIdx;
+    const int key = _mm512_reduce_max_epi32(best);
 #else
-    ScoredMove *best      = (excluded == begin) ? begin + 1 : begin;
-    Score       bestScore = std::numeric_limits<Score>::lowest();
-    for (ScoredMove *m = begin; m < excluded; ++m) {
-        if (m->score > bestScore) {
-            bestScore = m->score;
-            best      = m;
-        }
+    int key = INT_MIN;
+    for (int i = 0; i < n; ++i) {
+        const int k = int(begin[i].score) * 65536 + (65535 - i);
+        key         = std::max(key, k < bound ? k : INT_MIN);
     }
-    for (ScoredMove *m = const_cast<ScoredMove *>(excluded) + 1; m < end; ++m) {
-        if (m->score > bestScore) {
-            bestScore = m->score;
-            best      = m;
-        }
-    }
-    return best;
 #endif
+    // The short-list insertion sort does not rank its negative tail.
+    if (n <= Search::InsertionSortLimit && key < 0)
+        return nullptr;
+    assert(key != INT_MIN);
+    return begin + (65535 - (key & 65535));
 }
 
 }  // namespace
@@ -446,6 +421,7 @@ MovePicker::MovePicker(Rule rule, const Board &board, ExtraArgs<MovePicker::MAIN
     , hasPolicy(false)
     , useNormalizedPolicy(args.useNormalizedPolicy)
     , normalizedPolicyTemp(args.normalizedPolicyTemp)
+    , policyCache(args.policyCache)
 #ifdef POLICY_TRAINING
     , traceEligible(true)
 #endif
@@ -479,6 +455,11 @@ MovePicker::MovePicker(Rule rule, const Board &board, ExtraArgs<MovePicker::MAIN
         ttmValid = true;
     }
     else {
+        // Only an ordinary MAIN start may narrow. A defence picker can
+        // subsequently fall through to MAIN_MOVES and must stay full.
+        if (args.compactCandidates && !generatePassMove && !vcnAttackOrder && !useNormalizedPolicy
+            && board.evaluator())
+            candidatesMode = Candidates::Compact;
         stage    = MAIN_TT;
         ttmValid = true;
     }
@@ -661,12 +642,130 @@ auto MovePicker::orderingScorer(Color self, [[maybe_unused]] bool trace)
     };
 }
 
+#ifdef USE_AVX512
+/// Score consecutive cells, then compact only the candidates in ascending Pos order.
+/// The scalar picker handles lists that need policy tracing, normalization or VCN tiers.
+template <class RawScores>
+static ScoredMove *generateMainBatches(const Board              &board,
+                                       const Bitboard           &candidates,
+                                       const MoveHistoryScoring &history,
+                                       ScoredMove               *moves,
+                                       ScoredMove              *&end,
+                                       RawScores                 rawScores)
+{
+    static_assert(sizeof(ScoredMove) == 8 && offsetof(ScoredMove, pos) == 0
+                  && offsetof(ScoredMove, score) == 2 && offsetof(ScoredMove, rawScore) == 4);
+    const Color self    = board.sideToMove();
+    const auto  rows    = history.mainHistory->continuationRows(board);
+    const Pos   last    = board.getLastMove();
+    Pos         counter = Pos::NONE;
+    if (history.counterMoveHistory && board.isInBoard(last)) {
+        const auto [pos, required] = (*history.counterMoveHistory)[~self][last.moveIndex()].get();
+        if (board.isInBoard(pos) && board.pattern4(pos, self) >= required)
+            counter = pos;
+    }
+
+    const auto lanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const auto lo    = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const auto hi    = _mm512_add_epi32(lo, _mm512_set1_epi32(8));
+    auto       best  = _mm512_set1_epi32(INT_MIN);
+    int        count = 0;
+
+    auto emit = [&](Pos first, __mmask16 mask) {
+        const auto pairs = board.pattern4Pairs<16>(first);
+        const auto p4 =
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(pairs.data())));
+        const auto own     = _mm512_and_si512(_mm512_srl_epi32(p4, _mm_cvtsi32_si128(4 * self)),
+                                          _mm512_set1_epi32(15));
+        const auto attacks = _mm512_cmpge_epi32_mask(own, _mm512_set1_epi32(H_FLEX3));
+        const auto bonus   = history.mainHistory->orderingBonuses(self, first, rows, attacks);
+        const auto pos     = _mm512_add_epi32(_mm512_set1_epi32(first), lanes);
+        const auto cm      = _mm512_cmpeq_epi32_mask(pos, _mm512_set1_epi32(counter));
+        const auto raw     = rawScores(first, mask);
+        auto       score   = _mm512_add_epi32(raw, bonus);
+        score =
+            _mm512_mask_add_epi32(score, cm, score, _mm512_set1_epi32(history.counterMoveBonus));
+        score             = _mm512_min_epi32(_mm512_max_epi32(score, _mm512_set1_epi32(INT16_MIN)),
+                                 _mm512_set1_epi32(INT16_MAX));
+        const auto high   = _mm512_slli_epi32(score, 16);
+        const auto packed = _mm512_or_si512(high, pos);
+        _mm512_mask_compressstoreu_epi64(moves + count,
+                                         __mmask8(mask),
+                                         _mm512_permutex2var_epi32(packed, lo, raw));
+        const int upper = count + _mm_popcnt_u32(mask & 255);
+        _mm512_mask_compressstoreu_epi64(moves + upper,
+                                         __mmask8(mask >> 8),
+                                         _mm512_permutex2var_epi32(packed, hi, raw));
+
+        // Same tie-break as pickNextMain. Map dense list indices back to active lanes.
+        const auto inv  = _mm512_sub_epi32(_mm512_set1_epi32(65535 - count), lanes);
+        const auto keys = _mm512_or_si512(high, _mm512_maskz_expand_epi32(mask, inv));
+        best            = _mm512_mask_max_epi32(best, mask, best, keys);
+        count += _mm_popcnt_u32(mask);
+    };
+
+    for (int y = 0; y < board.size(); ++y) {
+        const uint32_t bits = candidates.row(y);
+        if (bits & 0xffff)
+            emit(Pos(0, y), __mmask16(bits));
+        // Right-align the second window so every history load stays inside its row.
+        if (bits >> 16) {
+            constexpr int x = MAX_BOARD_SIZE - 16;
+            emit(Pos(x, y), __mmask16((bits & 0xffff0000u) >> x));
+        }
+    }
+    end           = moves + count;
+    const int key = _mm512_reduce_max_epi32(best);
+    if (count <= InsertionSortLimit && key < 0)
+        return moves;
+    return moves + (65535 - (key & 65535));
+}
+#endif
+
 /// Score ordinary classical candidates during generation. Keep their order for the tail sort.
 /// Kept NO_INLINE so the tight candidate loop gets a full GPR budget instead of spilling inside
 /// MovePicker::operator()().
 NO_INLINE ScoredMove *MovePicker::generateClassicalMain()
 {
-    const Color                       self = board.sideToMove();
+    const Color self = board.sideToMove();
+#ifdef USE_AVX512
+    if (historyScoring.mainHistory && !Evaluation::policyCrossActiveMask(rule, self)) {
+        const Evaluation::ClassicalPolicyNumerators numerators(rule, self);
+        auto                                        raw = [&](Pos first, __mmask16 mask) {
+            const auto patterns = board.patternRows<16>(first);
+            const auto indices =
+                PatternConfig::patternCodeIndices(_mm512_loadu_si512(patterns.data()));
+            // Gather aligned pairs so even the final 16-bit PCODE entry is in bounds.
+            auto lookup = [mask](__m512i index, const int32_t *table) {
+                const auto pairs = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(),
+                                                               mask,
+                                                               _mm512_srli_epi32(index, 1),
+                                                               PatternConfig::PCODE,
+                                                               4);
+                const auto odd = _mm512_test_epi32_mask(index, _mm512_set1_epi32(1));
+                const auto code = _mm512_and_si512(_mm512_mask_srli_epi32(pairs, odd, pairs, 16),
+                                                   _mm512_set1_epi32(PatternConfig::PCODE_MASK));
+                return _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), mask, code, table, 4);
+            };
+            const auto black =
+                lookup(_mm512_and_si512(indices, _mm512_set1_epi32(65535)), numerators.black);
+            const auto white = lookup(_mm512_srli_epi32(indices, 16), numerators.white);
+            const auto sum = _mm512_add_epi32(black, white);
+            static_assert(Evaluation::ClassicalPolicyBlend::Scale == 256);
+            const auto rounded =
+                _mm512_mask_add_epi32(sum, _mm512_movepi32_mask(sum), sum, _mm512_set1_epi32(255));
+            return _mm512_min_epi32(
+                _mm512_max_epi32(_mm512_srai_epi32(rounded, 8), _mm512_set1_epi32(INT16_MIN)),
+                _mm512_set1_epi32(INT16_MAX));
+        };
+        return generateMainBatches(board,
+                                   board.candidateIterSet(),
+                                   historyScoring,
+                                   moves,
+                                   endMove,
+                                   raw);
+    }
+#endif
     Evaluation::ClassicalPolicyScorer scorer(rule, board);
 
     Pos      counterMove   = Pos::NONE;
@@ -756,6 +855,81 @@ NO_INLINE ScoredMove *MovePicker::generateClassicalMain()
                        : run(std::false_type {}, std::false_type {});
 }
 
+// PERF-13 (2026-12-28), adapted from Rapfi 25c99b8. The worker gets the
+// largest power of two within its share. Failure leaves the picker uncached.
+size_t MainPolicyCache::workerSlots(size_t workers, size_t totalEntries)
+{
+    const size_t share = workers ? std::min(totalEntries, Capacity) / workers : 0;
+    size_t       slots = Capacity;
+    while (slots > share)
+        slots /= 2;
+    return slots;
+}
+
+void MainPolicyCache::allocate(size_t workers, size_t totalEntries, Entry *(*reserve)(size_t))
+{
+    entries.reset();
+    mask               = 0;
+    const size_t slots = workerSlots(workers, totalEntries);
+    if (!slots)
+        return;
+    entries.reset(reserve ? reserve(slots) : new (std::nothrow) Entry[slots]);
+    if (entries)
+        mask = slots - 1;
+}
+
+const Score *MainPolicyCache::lookup(const Board &board, const Bitboard &candidates)
+{
+#ifdef RAPFI_TESTS
+    ++probes;
+#endif
+    const auto  key = board.zobristKey();
+    const auto &e   = entries[key & mask];
+    // Both generators enumerate the entire clipped bitset in ascending Pos order.
+    // Equality therefore also checks the length and the index of every score.
+    if (!e.count || e.key != key || e.side != board.sideToMove()
+        || std::memcmp(e.rows, board.horizontalRows(), board.size() * sizeof(uint64_t))
+        || std::memcmp(e.candidates.words, candidates.words, sizeof(candidates.words)))
+        return nullptr;
+#ifdef RAPFI_TESTS
+    ++hits;
+#endif
+    return e.scores;
+}
+
+void MainPolicyCache::store(const Board      &board,
+                            const Bitboard   &candidates,
+                            const ScoredMove *moves,
+                            int               length)
+{
+    if (length <= 0 || length > MaxMoves)
+        return;
+    const auto key = board.zobristKey();
+    auto      &e   = entries[key & mask];
+    e.key          = key;
+    e.count        = uint16_t(length);
+    e.side         = board.sideToMove();
+    e.candidates   = candidates;
+    std::copy_n(board.horizontalRows(), board.size(), e.rows);
+    for (int i = 0; i < length; ++i)
+        e.scores[i] = moves[i].rawScore;
+}
+
+bool MovePicker::expandCandidates(Value bestValue)
+{
+    if (candidatesMode != Candidates::Compact || stage != ALLMOVES || curMove != endMove
+        || bestValue > VALUE_MATED_IN_MAX_PLY)
+        return false;
+
+    // Standard has no forbidden points. Exhaustion accounts for every
+    // compact cell, including the TT move if present. pickNextMove also
+    // suppresses an outside TT move in the second list.
+    candidatesMode = Candidates::Omitted;
+    stage          = MAIN_MOVES;
+    lastMove       = nullptr;
+    return true;
+}
+
 /// Generate and score ordinary evaluator candidates in generation order, returning the move
 /// that will land at moves[0] after fastPartialSort(..., 0, ScoreComparator{}).
 ScoredMove *MovePicker::generateEvaluatorMain(Evaluation::Evaluator *evaluator)
@@ -763,9 +937,59 @@ ScoredMove *MovePicker::generateEvaluatorMain(Evaluation::Evaluator *evaluator)
     using Evaluation::PolicyBuffer;
     const Color  self = board.sideToMove();
     PolicyBuffer policy(board.size());
-    ScoredMove  *out = moves;
-    FOR_EVERY_CAND_POS(&board, pos)
-    {
+    auto         candidates = board.candidateIterSet();
+    if (candidatesMode != Candidates::Full) {
+        // Rebuild the same subset after undo on the rare recovery path.
+        // One snapshot drives the flags, both scorers and the raw cache.
+        const auto local = compactCandidates<3>(board, candidates);
+        if (candidatesMode == Candidates::Compact)
+            candidates = local;
+        else
+            for (int i = 0; i < Bitboard::NumWords; ++i)
+                candidates.words[i] &= ~local.words[i];
+    }
+#ifdef USE_AVX512
+    if (historyScoring.mainHistory) {
+        if (!policy.setCandidateFlags(candidates)) {
+            endMove = moves;
+            return moves;
+        }
+        hasPolicy = true;
+        if (policyCache) {
+            if (auto *scores = policyCache->lookup(board, candidates)) {
+                // Expand only the stored scores, including a short final batch.
+                return generateMainBatches(
+                    board,
+                    candidates,
+                    historyScoring,
+                    moves,
+                    endMove,
+                    [&](Pos, __mmask16 mask) {
+                        const int  n   = _mm_popcnt_u32(mask);
+                        const auto raw = _mm256_maskz_loadu_epi16(__mmask16((1u << n) - 1), scores);
+                        scores += n;
+                        return _mm512_maskz_expand_epi32(mask, _mm512_cvtepi16_epi32(raw));
+                    });
+            }
+        }
+        evaluator->evaluatePolicy(board,
+                                  policy,
+                                  useSmallPolicy ? Evaluation::ACC_LEVEL_HIGH
+                                                 : Evaluation::ACC_LEVEL_BEST);
+        auto *best = generateMainBatches(
+            board,
+            candidates,
+            historyScoring,
+            moves,
+            endMove,
+            [&](Pos first, __mmask16 mask) { return policy.scores(first, mask); });
+        if (policyCache)
+            policyCache->store(board, candidates, moves, int(endMove - moves));
+        return best;
+    }
+#endif
+    ScoredMove *out = moves;
+    for (Bitboard::Cursor cursor(candidates); Pos pos = cursor.next();) {
         *out++ = pos;
         policy.setComputeFlag(pos);
     }
@@ -773,17 +997,19 @@ ScoredMove *MovePicker::generateEvaluatorMain(Evaluation::Evaluator *evaluator)
     if (endMove == moves)
         return moves;
 
-    evaluator->evaluatePolicy(board,
-                              policy,
-                              useSmallPolicy ? Evaluation::ACC_LEVEL_HIGH
-                                             : Evaluation::ACC_LEVEL_BEST);
+    const auto *scores = policyCache ? policyCache->lookup(board, candidates) : nullptr;
+    if (!scores)
+        evaluator->evaluatePolicy(board,
+                                  policy,
+                                  useSmallPolicy ? Evaluation::ACC_LEVEL_HIGH
+                                                 : Evaluation::ACC_LEVEL_BEST);
     hasPolicy = true;
 
     auto        scoreMove = orderingScorer<ScoreType(MAIN_HISTORY | COUNTER_MOVE)>(self, false);
     ScoredMove *best      = moves;
     Score       bestScore = std::numeric_limits<Score>::lowest();
     for (ScoredMove *m = moves; m < endMove; ++m) {
-        m->rawScore = policy.score(m->pos);
+        m->rawScore = scores ? scores[m - moves] : policy.score(m->pos);
         scoreMove(*m);
         // Candidates arrive in ascending Pos order, so the first equal score wins.
         if (m->score > bestScore) {
@@ -791,6 +1017,8 @@ ScoredMove *MovePicker::generateEvaluatorMain(Evaluation::Evaluator *evaluator)
             best      = m;
         }
     }
+    if (policyCache && !scores)
+        policyCache->store(board, candidates, moves, int(endMove - moves));
     // A short insertion sort keeps the original first move if no score reaches zero.
     if (size_t(endMove - moves) <= InsertionSortLimit && bestScore < 0)
         return moves;
@@ -907,17 +1135,14 @@ top:
                 board.thisThread() ? board.thisThread()->evaluator.get() : nullptr;
             // Keep generation order intact so a second inspection can reproduce the entire tail.
             curMove = evaluator ? generateEvaluatorMain(evaluator) : generateClassicalMain();
-            if (endMove - moves <= 1) {
+            if (endMove - moves <= 1
+                || (size_t(endMove - moves) <= InsertionSortLimit && curMove->score < 0)) {
+                // A short all-negative list stays in generation order.
                 stage = ALLMOVES;
                 goto top;
             }
-            if (size_t(endMove - moves) > InsertionSortLimit) {
-                firstPicked = curMove;
-                stage       = MAIN_PICK2;
-            }
-            else {
-                stage = MAIN_REMAINDER;
-            }
+            mainPicked = 1;
+            stage      = MAIN_REMAINDER;
             if (Pos move = pickNextMove<Next>(curMove + 1, []() { return true; }))
                 return move;
             goto top;
@@ -931,24 +1156,28 @@ top:
         stage = ALLMOVES;
         goto top;
 
-    case MAIN_PICK2:
-        curMove = pickBestExcluding(moves, endMove, firstPicked);
-        stage   = MAIN_REMAINDER_2;
-        if (Pos move = pickNextMove<Next>(curMove + 1, []() { return true; }))
-            return move;
-        goto top;
-
-    case MAIN_REMAINDER:
+    case MAIN_REMAINDER: {
+        // Defer a full sort while a cutoff or move-count limit is likely.
+        // pickNextMove always advances past the examined move, even on a filter.
+#ifdef USE_AVX512
+        constexpr int LazyLimit = 8;
+#else
+        constexpr int LazyLimit = 2;
+#endif
+        if (mainPicked < LazyLimit && endMove - moves >= 16) {
+            if (auto *next = pickNextMain(moves, endMove, curMove - 1)) {
+                curMove = next;
+                ++mainPicked;
+                if (Pos move = pickNextMove<Next>(curMove + 1, []() { return true; }))
+                    return move;
+                goto top;
+            }
+        }
         fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
-        curMove = moves + 1;
+        curMove = moves + mainPicked;
         stage   = ALLMOVES;
         goto top;
-
-    case MAIN_REMAINDER_2:
-        fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
-        curMove = moves + 2;
-        stage   = ALLMOVES;
-        goto top;
+    }
 
     case DEFENDFIVE_MOVES:
         assert(board.p4Count(~board.sideToMove(), A_FIVE));

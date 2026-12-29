@@ -1,0 +1,53 @@
+--- a/command/gomocup.cpp
++++ b/command/gomocup.cpp
+@@ -116,6 +116,8 @@
+            bool                               swapable    = false,
+            bool                               disableOpeningQuery = false)
+ {
++    if (playReceived)
++        MESSAGEL("CMD07 receive " << *playReceived << " parsed " << now());
+     if (pendingIncrement) {
+         options.increment = *pendingIncrement;
+         pendingIncrement.reset();
+@@ -167,9 +169,11 @@
+         // the move at once (e.g. with the next BOARD); the protocol thread
+         // must then see the flag false and wait on protocolMutex, not drop
+         // that command as "received while thinking" (CMD-01).
++        const Time outputStart = now();
+         thinking = false;
+         sendActionAndUpdateBoard(Search::Engine.ctx.resultAction, Search::Engine.ctx.bestMove);
+ 
++        MESSAGEL("CMD07 output " << outputStart << " flushed " << now());
+         // Subtract used match time
+         Time usedTime = now() - Search::Engine.ctx.playOrigin.value_or(startTime);
+         if (options.timeLimit && options.matchTime > 0
+--- a/search/searchengine.cpp
++++ b/search/searchengine.cpp
+@@ -366,7 +366,9 @@
+     // Clone the input board to main thread and update evaluator
+     const bool allowContinuation = completedRootSearch;
+     completedRootSearch          = false;  // A failed setup or search cannot arm the next root.
++    const Time load = now();
+     main()->setBoardAndEvaluator(board, allowContinuation);
++    MESSAGEL("CMD07 board " << load << " ready " << now());
+ 
+     // Expand board candidate if needed
+     Opening::expandCandidate(*main()->board);
+--- a/search/ab/search.cpp
++++ b/search/ab/search.cpp
+@@ -512,6 +512,7 @@
+         }
+     }
+ 
++    MESSAGEL("CMD07 search " << now() << " cap " << ctx.timectl.maximum() << " elapsed " << ctx.timectl.elapsed());
+     // Replanning can change the cap. Trivial replies and forced database moves
+     // have already been handled. Return a filtered root without scoring a PV.
+     if (ctx.playOrigin && (th.engine.isTerminating() || checkTimeupCondition(ctx.timectl))) {
+@@ -532,6 +533,7 @@
+     ctx.printer.printSearchStarts(th, ctx.timectl);
+     th.engine.runOnAllThreads([this](SearchThread &t) { search(t); }, true);
+ 
++    MESSAGEL("CMD07 finished " << now());
+     // Select best thread according to eval and completed depth when needed
+     SearchThread *bestThread = &th;
+     if (opts.multiPV == 1 && !SkillMovePicker(opts.strengthLevel).enabled() && !opts.balanceMode)

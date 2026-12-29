@@ -29,6 +29,10 @@
 /// MsgMode represents the message mode that controls how messages are outputed in search.
 enum class MsgMode { NONE, BRIEF, NORMAL, UCILIKE };
 
+namespace Search {
+struct SearchOptions;
+}
+
 namespace Config {
 
 extern const std::string InternalConfig;
@@ -71,8 +75,12 @@ extern GeneralConfig GeneralCfg;
 /// Loads TOML config from a text stream.
 /// @param configStream Input config text stream.
 /// @param attachDatabase Whether to attach the configured default database.
+/// @param options Protocol request to replan after a successful capped config reload.
 /// @return True if config is loaded successfully.
-bool loadConfig(std::istream &configStream, bool attachDatabase = true);
+bool loadConfig(std::istream          &configStream,
+                bool                   attachDatabase = true,
+                Search::SearchOptions *options        = nullptr,
+                int                    boardSize      = 15);
 
 /// Load the current LZ4-compressed classical model: base tables and scale followed
 /// by the required v8 four-table compact policy payload. Retains configured readout

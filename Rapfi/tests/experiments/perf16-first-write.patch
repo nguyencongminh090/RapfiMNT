@@ -1,0 +1,517 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -32,6 +32,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <mutex>
++#include <stdexcept>
+ #include <type_traits>
+ #include <typeinfo>
+ #include <vector>
+@@ -181,6 +182,10 @@
+
+     MovePlan(int size, int x, int y, const int8_t *groupIndex, const int8_t *groupEnd);
+
++    // All first-writer masks occurring on sizes 1..MAX_BOARD_SIZE, indexed for dispatch.
++    static constexpr uint16_t Masks[] =
++        {0, 1, 4, 7, 27, 38, 63, 64, 73, 216, 219, 256, 292, 295, 416, 448, 484, 511};
++    uint8_t  firstId[40];
+     LineCell line[40];
+     int      count = 0;
+     uint16_t outputs[145];
+@@ -209,6 +214,7 @@
+
+ #ifdef RAPFI_TESTS
+     friend struct ValueStep;
++    friend std::vector<PlanDump> dumpPlans(int);
+     int                                       groupMisses = 0;
+     void                                      dump(AccumulatorDump &out) const;
+     friend std::vector<std::vector<uint16_t>> listTouchedOuterCells(int boardSize);
+@@ -216,8 +222,8 @@
+
+ private:
+     const MovePlan *plans;
+-    // A padded board of deltas. Every playable slot starts and ends a move at zero.
+-    // Border slots can accumulate arbitrary values and are never pooled.
++    // Scratch may be dirty on entry. Before any add, the first contributor overwrites
++    // all channels, even for zero deltas and border slots. Only playable slots are pooled.
+     alignas(Alignment) std::array<int16_t, FeatDWConvDim> deltaConv[MaxOuterCells] {};
+
+     // Each perspective owns its accumulator. All nine slots are populated together.
+@@ -922,25 +928,36 @@
+     bool      touched[MaxOuterCells] {};
+     auto      mark = [&](int xi, int yi) {
+         const int slot = yi * stride + xi;
++        uint16_t  mask = 0;
+         for (int dy = 0; dy < 3; ++dy)
+-            for (int dx = 0; dx < 3; ++dx)
+-                touched[slot + dy * stride + dx] = true;
+-        return uint16_t(slot);
++            for (int dx = 0; dx < 3; ++dx) {
++                auto &seen = touched[slot + dy * stride + dx];
++                if (!seen)
++                    mask |= 1 << (3 * dy + dx);
++                seen = true;
++            }
++        return mask;
+     };
+
+     // Clip the inputs before expanding their 3x3 footprints. Clipping only the
+     // output of an infinite-board star includes spurious cells near the edges.
+-    mark(x, y);
++    [[maybe_unused]] const auto centerMask = mark(x, y);
++    assert(centerMask == 0x1ff);
+     for (int dir = 0; dir < 4; ++dir)
+         for (int dist = -LineShapeHalf; dist <= LineShapeHalf; ++dist) {
+             const int xi = x + dist * DX[dir], yi = y + dist * DY[dir];
+             if (!dist || xi < 0 || xi >= size || yi < 0 || yi >= size)
+                 continue;
+-            line[count++] = {uint16_t(yi * size + xi),
+-                             uint16_t(Power3[dist + LineShapeHalf]),
+-                             mark(xi, yi),
+-                             uint8_t(dir),
+-                             uint8_t(groupIndex[yi] * 3 + groupIndex[xi])};
++            const auto mask = mark(xi, yi);
++            const auto id   = std::find(std::begin(Masks), std::end(Masks), mask);
++            if (id == std::end(Masks))
++                throw std::logic_error("Unknown Mix9SVQ first-writer mask");
++            firstId[count] = uint8_t(id - Masks);
++            line[count++]  = {uint16_t(yi * size + xi),
++                              uint16_t(Power3[dist + LineShapeHalf]),
++                              uint16_t(yi * stride + xi),
++                              uint8_t(dir),
++                              uint8_t(groupIndex[yi] * 3 + groupIndex[xi])};
+         }
+
+     // The nine disjoint rectangles cover the playable board, excluding the border.
+@@ -999,7 +1016,7 @@
+     {
+         uint16_t       oldMapIdx, newMapIdx;
+         uint16_t       slot;
+-        uint8_t        group;
++        uint8_t        group, firstId;
+         const int16_t *oldFeat, *newFeat;
+     } changeTable[40];
+     const int dPower3 = pieceColor + 1;
+@@ -1020,6 +1037,10 @@
+     auto *const RESTRICT mapSumPtr     = mapSum;
+     auto *const RESTRICT mapConvPtr    = mapConv;
+     auto *const RESTRICT deltaPtr      = deltaConv;
++#ifdef RAPFI_TESTS
++    if (poisonScratch)
++        std::memset(deltaConv, 0xa5, sizeof deltaConv);
++#endif
+
+     // All four directions change at the center. Sum the four new rows directly.
+     const int oldCenter = inner[center];
+@@ -1051,7 +1072,8 @@
+         const auto   *newFeat = w.mapping.rows[m][w.mapping.rowIndex(m, newShape)];
+         multiPrefetch<sizeof(int16_t) * FeatureDim>(oldFeat);
+         multiPrefetch<sizeof(int16_t) * FeatureDim>(newFeat);
+-        changeTable[i] = {oldRow, newRow, point.slot, point.group, oldFeat, newFeat};
++        changeTable[i] =
++            {oldRow, newRow, point.slot, point.group, plan.firstId[i], oldFeat, newFeat};
+     }
+
+     // An off-center cell replaces one signed 10-bit row. Its ReLU delta is
+@@ -1072,36 +1094,65 @@
+             convWeights[k] = I16LS::load(w.head.feature_dwconv_weight[k]);
+     }
+
+-    auto accumulatePoint = [&](int slot, int group, auto &oldFeats, auto &newFeats) {
++    auto accumulatePoint = [&](int slot, int group, int id, auto &oldFeats, auto &newFeats) {
+         for (int b = 0; b < ConvB::NumBatch; b++) {
+             oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
+             newFeats[b] = I16Op::slli<2>(newFeats[b]);  // mul 4
+         }
+         // The full 3x3 scatter fits even at a corner. Each product must be
+         // rounded separately before subtraction.
+-        auto *box = deltaPtr + slot;
+-        for (int dy = 0; dy <= 2; dy++) {
+-            for (int dx = 0; dx <= 2; dx++) {
+-                const int kernelIdx = 8 - dy * 3 - dx;
+-                auto     *convBase  = box[dy * outerBoardSize + dx].data();
+-                if constexpr (HoistConvWeights) {
+-                    auto convW      = convWeights[kernelIdx];
+-                    auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[0]),
+-                                                 I16Op::mulhi(convW, oldFeats[0]));
+-                    I16LS::store(convBase, I16Op::add(I16LS::load(convBase), deltaConvF));
+-                }
+-                else {
+-                    auto *convWeightBase = w.head.feature_dwconv_weight[kernelIdx];
+-                    for (int b = 0; b < ConvB::NumBatch; b++) {
+-                        auto convW      = I16LS::load(convWeightBase + b * ConvB::RegWidth);
+-                        auto deltaConvF = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
+-                                                     I16Op::mulhi(convW, oldFeats[b]));
+-                        auto convPtr    = convBase + b * ConvB::RegWidth;
+-                        I16LS::store(convPtr, I16Op::add(I16LS::load(convPtr), deltaConvF));
+-                    }
++        auto *box     = deltaPtr + slot;
++        auto  scatter = [&](int mask)
++#if defined(__clang__) || defined(__GNUC__)
++                           __attribute__((always_inline))
++#endif
++        {
++#if defined(__clang__)
++    #pragma clang loop unroll(full)
++#endif
++            for (int k = 0; k < 9; ++k) {
++                const bool first = mask & (1 << k);
++                auto      *base  = box[(k / 3) * outerBoardSize + k % 3].data();
++                for (int b = 0; b < ConvB::NumBatch; ++b) {
++                    auto *dst   = base + b * ConvB::RegWidth;
++                    auto  convW = HoistConvWeights ? convWeights[8 - k]
++                                                   : I16LS::load(w.head.feature_dwconv_weight[8 - k]
++                                                                + b * ConvB::RegWidth);
++                    auto  delta = I16Op::sub(I16Op::mulhi(convW, newFeats[b]),
++                                            I16Op::mulhi(convW, oldFeats[b]));
++                    I16LS::store(dst, first ? delta : I16Op::add(I16LS::load(dst), delta));
+                 }
+             }
++        };
++        if constexpr (HoistConvWeights) {
++            // Constant masks remove the nine per-point branches on the ZMM path.
++            switch (id) {
++#define CASE(i) \
++    case i: scatter(MovePlan::Masks[i]); break
++                CASE(0);
++                CASE(1);
++                CASE(2);
++                CASE(3);
++                CASE(4);
++                CASE(5);
++                CASE(6);
++                CASE(7);
++                CASE(8);
++                CASE(9);
++                CASE(10);
++                CASE(11);
++                CASE(12);
++                CASE(13);
++                CASE(14);
++                CASE(15);
++                CASE(16);
++                CASE(17);
++#undef CASE
++            default: std::abort();
++            }
+         }
++        else
++            scatter(MovePlan::Masks[id]);
+
+         for (int b = ConvB::NumBatch; b < FeatB::NumBatch; ++b) {
+             auto &acc = direct[group][b - ConvB::NumBatch];
+@@ -1113,6 +1164,8 @@
+     for (int i = -1; i < plan.count; ++i) {
+         I16Op::R oldFeats[FeatB::NumBatch], newFeats[FeatB::NumBatch];
+         int      slot = y * outerBoardSize + x, group = groupIndex[y] * 3 + groupIndex[x];
++        int      id = arraySize(MovePlan::Masks) - 1;
++        static_assert(MovePlan::Masks[arraySize(MovePlan::Masks) - 1] == 0x1ff);
+         if (i < 0) {
+             for (int b = 0; b < FeatB::NumBatch; ++b) {
+                 const int offset = b * FeatB::RegWidth;
+@@ -1143,8 +1196,9 @@
+
+             slot  = c.slot;
+             group = c.group;
++            id    = c.firstId;
+         }
+-        accumulatePoint(slot, group, oldFeats, newFeats);
++        accumulatePoint(slot, group, id, oldFeats, newFeats);
+     }
+
+     // Finish each changed output once. Addition wraps in int16 before ReLU, then
+@@ -1170,7 +1224,6 @@
+                 const int offset = b * ConvB::RegWidth;
+                 auto      oldF   = I16LS::load(mapConvPtr[oldRow].data() + offset);
+                 auto      newF   = I16Op::add(oldF, I16LS::load(deltaPtr[o].data() + offset));
+-                I16LS::store(deltaPtr[o].data() + offset, I16Op::setzero());
+                 I16LS::store(mapConvPtr[newRow].data() + offset, newF);
+                 auto diff      = I16Op::sub(I16Op::max(newF, I16Op::setzero()),
+                                        I16Op::max(oldF, I16Op::setzero()));
+@@ -1241,6 +1294,8 @@
+     const int       numOuter = outerBoardSize * outerBoardSize;
+     const uint16_t *inner    = versionInnerIndexTable + currentVersion * numCells;
+     const uint16_t *outer    = versionOuterIndexTable + currentVersion * numOuter;
++    out.innerRows.assign(inner, inner + numCells);
++    out.outerRows.assign(outer, outer + numOuter);
+     out.indexTable.resize(numCells);
+     out.mapSum.resize(numCells);
+     out.mapConv.resize(numOuter);
+@@ -1259,6 +1314,22 @@
+             out.group[i][j] = sum.group[i][j];
+ }
+
++std::vector<PlanDump> dumpPlans(int n)
++{
++    Accumulator           acc(n);
++    std::vector<PlanDump> out(n * n);
++    for (int i = 0; i < n * n; ++i) {
++        const auto &p = acc.plans[i];
++        auto       &d = out[i];
++        d.writes.emplace_back(i + 2 * (i / n), 511);
++        for (int k = 0; k < p.count; ++k)
++            d.writes.emplace_back(p.line[k].slot, MovePlan::Masks[p.firstId[k]]);
++        d.outputs.assign(p.outputs, p.outputs + p.end[8]);
++        std::copy_n(p.end, 9, d.ends.begin());
++    }
++    return out;
++}
++
+ std::vector<std::vector<uint16_t>> listTouchedOuterCells(int boardSize)
+ {
+     Accumulator acc(boardSize);
+--- a/eval/mix9svqnnue.h
++++ b/eval/mix9svqnnue.h
+@@ -54,9 +54,20 @@
+                     const StarBlockWeight<64, 64> &other);
+ };
+
+-/// Test hook: a copy of one perspective's accumulator state (tests/mix9svq_acc_tests.cpp).
++
++inline thread_local bool poisonScratch = false;
++struct PlanDump
++{
++    std::vector<std::pair<int, int>> writes;
++    std::vector<int> outputs;
++    std::array<int, 9> ends;
++};
++std::vector<PlanDump> dumpPlans(int n);
++
++/// Copy of one perspective including the physical version rows.
+ struct AccumulatorDump
+ {
++    std::vector<uint16_t> innerRows, outerRows;
+     int                                  boardSize = 0;
+     int                                  version   = 0;  // committed stones
+     std::vector<std::array<uint32_t, 4>> indexTable;     // [N*N] line-shape codes
+--- a/tests/mix9svq_acc_tests.cpp
++++ b/tests/mix9svq_acc_tests.cpp
+@@ -925,6 +925,208 @@
+     line.undo();
+ }
+
++void movePlan_allSquaresAndSizes_firstWriterMatchesOracle()
++{
++    for (int n = 1; n <= MAX_BOARD_SIZE; ++n) {
++        auto plans = mix9svq::dumpPlans(n);
++        for (int c = 0; c < n * n; ++c) {
++            std::vector<std::pair<int, int>> order;
++            for (int i = 0; i < n * n; ++i) {
++                int x = i % n - c % n, y = i / n - c / n;
++                if (std::max(std::abs(x), std::abs(y)) > 5)
++                    continue;
++                int rank = i == c    ? 0
++                           : y == 0  ? 6 + x
++                           : x == 0  ? 17 + y
++                           : x == -y ? 28 + x
++                           : x == y  ? 39 + x
++                                     : -1;
++                if (rank >= 0)
++                    order.emplace_back(rank, i + 2 * (i / n));
++            }
++            std::sort(order.begin(), order.end());
++            std::vector<std::pair<int, int>> expected;
++            for (auto [rank, slot] : order)
++                expected.emplace_back(slot, 0);
++            std::array<std::vector<int>, 9> groups;
++            for (int y = 0; y < n + 2; ++y)
++                for (int x = 0; x < n + 2; ++x)
++                    for (auto &[slot, mask] : expected) {
++                        int dx = x - slot % (n + 2), dy = y - slot / (n + 2);
++                        if (dx < 0 || dx > 2 || dy < 0 || dy > 2)
++                            continue;
++                        mask |= 1 << (3 * dy + dx);
++                        if (x && x <= n && y && y <= n)
++                            groups[3 * ((3 * y - 2) / n) + (3 * x - 2) / n].push_back(y * (n + 2)
++                                                                                      + x);
++                        break;
++                    }
++            assert(expected == plans[c].writes);
++            std::vector<int> outputs;
++            for (int g = 0; g < 9; ++g) {
++                outputs.insert(outputs.end(), groups[g].begin(), groups[g].end());
++                assert(plans[c].ends[g] == int(outputs.size()));
++            }
++            assert(outputs == plans[c].outputs);
++        }
++    }
++}
++
++void movePlan_clippedRays_coversPaddedCorners()
++{
++    auto p = mix9svq::dumpPlans(15);
++    for (int c : {0, 14, 210, 224}) {
++        int x = c % 15 ? 16 : 0, y = c / 15 ? 16 : 0;
++        int o = 17 * y + x;
++        assert(p[c].writes.front().second == 511);
++        assert(std::find(p[c].outputs.begin(), p[c].outputs.end(), o) == p[c].outputs.end());
++    }
++}
++
++void movePlan_overlappingInputs_assignsOneFirstWriterPerSlot()
++{
++    auto             plan = mix9svq::dumpPlans(15)[112];
++    std::vector<int> counts(289);
++    for (auto [slot, mask] : plan.writes)
++        for (int k = 0; k < 9; ++k)
++            counts[slot + k / 3 * 17 + k % 3] += (mask >> k) & 1;
++    for (int o : plan.outputs)
++        assert(counts[o] == 1);
++}
++
++void checkDirty(Line &line, const SyntheticNet &net, bool policy = false)
++{
++    auto         fresh = makeEvaluator(net, line.board.size());
++    auto        &b     = line.board;
++    const auto   side  = b.sideToMove();
++    PolicyBuffer scores(b.size()), clean(b.size());
++    scores.setComputeFlagForAllEmptyCell(b);
++    clean.setComputeFlagForAllEmptyCell(b);
++    mix9svq::poisonScratch = true;
++    if (policy)
++        line.ev.evaluatePolicy(b, scores);
++    const auto v           = line.ev.evaluateValue(b);
++    mix9svq::poisonScratch = false;
++    checkNode(line, *fresh, net, false);
++    auto d = dump(line.ev, side), f = dump(*fresh, side);
++    auto vf = fresh->evaluateValue(b);
++    assert(d.innerRows == f.innerRows && d.outerRows == f.outerRows);
++    assert(bitsOf(v.win()) == bitsOf(vf.win()) && bitsOf(v.loss()) == bitsOf(vf.loss())
++           && bitsOf(v.draw()) == bitsOf(vf.draw()));
++    if (policy) {
++        fresh->evaluatePolicy(b, clean);
++        for (int i = 0; i < b.cellCount(); ++i)
++            if (scores.getComputeFlag(i))
++                assert(bitsOf(scores(i)) == bitsOf(clean(i)));
++    }
++}
++
++void move_poisonedScratch_matchesCleanReplay()
++{
++    for (auto net : {&vqNet(), &denseNet()}) {
++        auto ev = makeEvaluator(*net, 15);
++        Line line(15, *ev);
++        for (Pos p : {Pos(0, 0), Pos(7, 7), Pos(14, 14), Pos(8, 6)}) {
++            line.play(p);
++            checkDirty(line, *net);
++        }
++    }
++}
++
++void move_zeroFirstDelta_overwritesStaleChannels()
++{
++    auto net = makeNet(false, 42, 2048, 1);
++    auto ev  = makeEvaluator(*net, 15);
++    Line line(15, *ev);
++    line.play(Pos(7, 7));
++    checkDirty(line, *net);
++    assert(dump(*ev, WHITE).mapConv == dump(*ev, BLACK).mapConv);
++}
++
++void move_multipleContributors_preservesSeparateRounding()
++{
++    auto ev = makeEvaluator(wrapNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(7, 6));
++    line.play(Pos(7, 7));
++    checkDirty(line, wrapNet());
++}
++
++void move_wrappingDelta_wrapsBeforeRelu()
++{
++    auto ev = makeEvaluator(extremeNet(), 22);
++    Line line(22, *ev);
++    line.play(Pos(11, 11));
++    checkDirty(line, extremeNet());
++    assert(dump(*ev, WHITE).mapConv[12 * 24 + 9][0] == 32500 + 1021 - 65536);
++}
++
++void move_undoThenOverlappingSibling_matchesOracle()
++{
++    auto ev = makeEvaluator(wrapNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(7, 7));
++    line.play(Pos(8, 7));
++    checkDirty(line, wrapNet());
++    line.undo();
++    line.play(Pos(7, 8));
++    checkDirty(line, wrapNet());
++}
++
++void move_clearThenDifferentCenter_matchesFreshState()
++{
++    auto ev = makeEvaluator(vqNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(7, 7));
++    ev->evaluateValue(line.board);
++    Line reset(15, *ev);
++    reset.play(Pos(0, 0));
++    checkDirty(reset, vqNet());
++}
++
++void move_multiPlyFlushThenRewind_preservesEveryVersion()
++{
++    for (auto net : {&denseNet(), &wrapNet()}) {
++        auto ev = makeEvaluator(*net, 15);
++        Line line(15, *ev);
++        for (Pos p : {Pos(0, 0), Pos(7, 7), Pos(1, 1), Pos(6, 7), Pos(14, 14)})
++            line.play(p);
++        for (;;) {
++            checkDirty(line, *net);
++            line.play(Pos::PASS);
++            checkDirty(line, *net);
++            line.undo();
++            if (!line.board.ply())
++                break;
++            line.undo();
++        }
++    }
++}
++
++void evaluateValue_dirtyScratch_matchesBothPerspectives()
++{
++    auto ev = makeEvaluator(vqNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(4, 6));
++    checkDirty(line, vqNet());
++    line.play(Pos::PASS);
++    checkDirty(line, vqNet());
++}
++
++void evaluatePolicy_passAndSibling_matchesRequestedScores()
++{
++    auto ev = makeEvaluator(wrapNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(5, 5));
++    line.play(Pos::PASS);
++    checkDirty(line, wrapNet(), true);
++    line.undo();
++    line.undo();
++    line.play(Pos(6, 6));
++    line.play(Pos::PASS);
++    checkDirty(line, wrapNet(), true);
++}
++
+ void move_emptyAndSingletonGroups_matchOracle()
+ {
+     // At (0,0) the 19x19 plan has lengths 34,4,0,4,1,0,0,0,0.
+@@ -1040,6 +1242,18 @@
+
+ void runMix9svqAccTests()
+ {
++    RUN_TEST(move_poisonedScratch_matchesCleanReplay);
++    RUN_TEST(movePlan_allSquaresAndSizes_firstWriterMatchesOracle);
++    RUN_TEST(movePlan_clippedRays_coversPaddedCorners);
++    RUN_TEST(movePlan_overlappingInputs_assignsOneFirstWriterPerSlot);
++    RUN_TEST(move_zeroFirstDelta_overwritesStaleChannels);
++    RUN_TEST(move_multipleContributors_preservesSeparateRounding);
++    RUN_TEST(move_wrappingDelta_wrapsBeforeRelu);
++    RUN_TEST(move_undoThenOverlappingSibling_matchesOracle);
++    RUN_TEST(move_clearThenDifferentCenter_matchesFreshState);
++    RUN_TEST(move_multiPlyFlushThenRewind_preservesEveryVersion);
++    RUN_TEST(evaluateValue_dirtyScratch_matchesBothPerspectives);
++    RUN_TEST(evaluatePolicy_passAndSibling_matchesRequestedScores);
+     RUN_TEST(move_emptyAndSingletonGroups_matchOracle);
+     RUN_TEST(move_oddGroupTail_preservesNextGroup);
+     RUN_TEST(move_pairedOutputs_wrapBeforeRelu);

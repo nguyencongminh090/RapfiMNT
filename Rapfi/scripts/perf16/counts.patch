@@ -1,0 +1,146 @@
+--- a/command/benchmark.cpp
++++ b/command/benchmark.cpp
+@@ -28,8 +28,8 @@
+ #include "argutils.h"
+ #include "command.h"
+
+-#ifdef PERF11_WORK
+-#include "../work.h"
++#ifdef RAPFI_TESTS
++#include "../centers.h"
+ #else
+ #include "../window.h"
+ #endif
+@@ -176,15 +176,17 @@
+
+     Hash::XXHasher hasher(TTSizeMB);
+     int index = 0;
+-#ifdef PERF11_WORK
+-    Perf11::Counts *counts;
+-    Search::Engine.main()->runTask([&](auto &) { counts = &Perf11::local; });
++#ifdef RAPFI_TESTS
++    Perf16::Counts *counts;
++    std::ofstream trace(std::getenv("PERF16_TRACE"), std::ios::binary);
++    trace.exceptions(std::ios::badbit | std::ios::failbit);
++    Search::Engine.main()->runTask([&](auto &) { counts = &Perf16::local; });
+ #else
+     int tid;
+     Search::Engine.main()->runTask([&](auto &) { tid = gettid(); });
+ #endif
+     Search::Engine.waitForIdle();
+-#ifndef PERF11_WORK
++#ifndef RAPFI_TESTS
+     Perf10::Group worker(tid, false);
+ #endif
+
+@@ -201,7 +203,7 @@
+         options.maxDepth = benchEntry.searchDepth;
+         Search::Engine.clear(true);
+
+-#ifdef PERF11_WORK
++#ifdef RAPFI_TESTS
+         *counts = {};
+ #else
+         const auto before = worker.read();
+@@ -212,7 +214,7 @@
+         Search::Engine.startThinking(*board, options, false);
+         Search::Engine.waitForIdle();
+         Time endTime = now();
+-#ifndef PERF11_WORK
++#ifndef RAPFI_TESTS
+         const auto end = Perf10::timestamp();
+         const auto pmu = Perf10::delta(before, worker.read());
+ #endif
+@@ -226,10 +228,12 @@
+                   << int(benchEntry.rule) << ' ' << board->size() << ' ' << options.maxDepth
+                   << ' ' << benchEntry.positionString << ' ' << nodes << ' ' << int(root.value)
+                   << ' ' << root.pv[0].x() << ' ' << root.pv[0].y();
+-#ifdef PERF11_WORK
+-        std::cout << " work " << counts->moves << ' ' << counts->values << ' ' << counts->hits;
+-        for (int i = 0; i < 65; ++i)
+-            std::cout << (i ? ',' : ' ') << counts->lengths[i];
++#ifdef RAPFI_TESTS
++        trace.write(reinterpret_cast<const char *>(counts->trace.data()),
++                    counts->trace.size() * sizeof(uint16_t));
++        std::cout << " centers " << counts->moves;
++        for (int i = 0; i < board->size() * board->size(); ++i)
++            std::cout << ' ' << counts->centers[board->size()][i];
+ #else
+         std::cout << " core " << tid << ' ' << begin << ' ' << end << ' ' << pmu.cycles
+                   << ' ' << pmu.second << ' ' << pmu.third << ' ' << pmu.fourth;
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -19,6 +19,7 @@
+ #include "mix9svqnnue.h"
+
+ #include "mixcommon.h"
++#include "../centers.h"
+
+ #include "../core/compressor.h"
+ #include "../core/iohelper.h"
+@@ -1013,6 +1014,9 @@
+     auto        next   = versionChangeNumTable[currentVersion];
+     const int   center = y * boardSize + x;
+     const auto &plan   = plans[center];
++    ++Perf16::local.moves;
++    ++Perf16::local.centers[boardSize][center];
++    Perf16::local.trace.push_back(uint16_t(center));
+     assert(next.inner + 1 + plan.count <= MaxInnerChanges[boardSize]);
+     assert(next.outer + plan.end[8] <= MaxOuterChanges[boardSize]);
+
+--- a/tests/mix9svq_acc_tests.cpp
++++ b/tests/mix9svq_acc_tests.cpp
+@@ -29,6 +29,7 @@
+ #include "../eval/mixcommon.h"
+ #include "../game/board.h"
+ #include "testutil.h"
++#include "../centers.h"
+
+ #include <algorithm>
+ #include <array>
+@@ -925,6 +926,36 @@
+     line.undo();
+ }
+
++void countCenters_flushAndUndo_countsPhysicalMovesOnly()
++{
++    auto ev = makeEvaluator(vqNet(), 15);
++    Line line(15, *ev);
++    Perf16::local = {};
++
++    line.play(Pos(2, 3));
++    line.play(Pos(7, 1));
++    ev->evaluateValue(line.board);
++    line.undo();
++    line.undo();
++    ev->evaluateValue(line.board);
++
++    assert(Perf16::local.moves == 2);
++    assert(Perf16::local.centers[15][47] == 1 && Perf16::local.centers[15][22] == 1);
++}
++
++void countCenters_otherSize_keepsBucketsSeparate()
++{
++    auto ev = makeEvaluator(vqNet(), 20);
++    Line line(20, *ev);
++    Perf16::local = {};
++
++    line.play(Pos(19, 19));
++    ev->evaluateValue(line.board);
++
++    assert(Perf16::local.moves == 1);
++    assert(Perf16::local.centers[20][399] == 1 && !Perf16::local.centers[15][399]);
++}
++
+ void move_emptyAndSingletonGroups_matchOracle()
+ {
+     // At (0,0) the 19x19 plan has lengths 34,4,0,4,1,0,0,0,0.
+@@ -1040,6 +1071,8 @@
+
+ void runMix9svqAccTests()
+ {
++    RUN_TEST(countCenters_flushAndUndo_countsPhysicalMovesOnly);
++    RUN_TEST(countCenters_otherSize_keepsBucketsSeparate);
+     RUN_TEST(move_emptyAndSingletonGroups_matchOracle);
+     RUN_TEST(move_oddGroupTail_preservesNextGroup);
+     RUN_TEST(move_pairedOutputs_wrapBeforeRelu);

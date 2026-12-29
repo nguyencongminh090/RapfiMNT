@@ -1,0 +1,25 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -1171,5 +1171,16 @@
+     auto evaluateGroup = [&](int y, int x, const StarBlockWeight<ValueDim, FeatureDim> &weights) {
+-        alignas(Alignment) int8_t input[FeatureDim];
+-        simd::crelu<FeatureDim, 32, true>(input, valueSum.group[y][x].data());
++        alignas(Alignment) int8_t bytes[FeatureDim];
++        simd::crelu<FeatureDim, 32, true>(bytes, valueSum.group[y][x].data());
+         auto &previous = groupInput[y][x];
++#ifdef USE_AVX512
++        // Compare all 64 packed bytes in one register. On a miss feed
++        // starBlock from the aligned cache so the temporary never escapes.
++        static_assert(FeatureDim == 64);
++        const auto packed = I8LS::load(bytes);
++        if (sameBucket && !_mm512_cmpneq_epi32_mask(packed, I8LS::load(previous)))
++            return;
++        I8LS::store(previous, packed);
++        const auto &input = previous;
++#else
++        const auto &input = bytes;
+         if (sameBucket && std::memcmp(input, previous, sizeof(input)) == 0)
+@@ -1178,2 +1189,3 @@
+         std::memcpy(previous, input, sizeof(input));
++#endif
+         starBlock(groupOutput[y][x], input, weights);

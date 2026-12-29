@@ -21,8 +21,12 @@
 #include "../config.h"
 #include "../core/iohelper.h"
 #include "../core/utils.h"
+#include "../search/ab/memory.h"
+#include "../search/ab/searcher.h"
+#include "../search/searchconfig.h"
 #include "../search/searchthread.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -140,7 +144,38 @@ std::filesystem::path resolvedConfigPath;
 
 bool allowInternalConfig = true;
 
-bool loadConfig(bool attachDatabase)
+void setSearcherMemoryLimit(Search::SearchOptions &options, int boardSize)
+{
+    auto &engine = Search::Engine;
+    engine.waitForIdle();
+    auto      *searcher        = engine.searcher();
+    const auto reserveMB       = Config::GeneralCfg.memoryReservedMB[options.rule.rule];
+    options.policyCacheEntries = 0;
+    if (options.maxMemoryBytes && Search::SearchCfg.budgetedPolicyCache
+        && dynamic_cast<Search::AB::ABSearcher *>(searcher)) {
+        const size_t workers = engine.size() ? engine.size() : Config::GeneralCfg.defaultThreadNum;
+        const auto plan = Search::AB::planAbMemory(options.maxMemoryBytes,
+                                                   reserveMB,
+                                                   workers,
+                                                   options.rule,
+                                                   boardSize,
+                                                   options.hashLimitKB);
+        searcher->setMemoryLimit(plan.ttKB);
+        if (searcher->getMemoryLimit() == plan.ttKB)
+            options.policyCacheEntries = plan.cacheEntries;
+        return;
+    }
+
+    // Legacy AB and MCTS treat HASH_SIZE as a replacement search budget.
+    size_t kb = options.hashLimitKB;
+    if (kb == SIZE_MAX) {
+        const size_t totalKB = options.maxMemoryBytes / 1024;
+        kb                   = reserveMB > totalKB / 1024 ? 0 : totalKB - reserveMB * 1024;
+    }
+    searcher->setMemoryLimit(std::max<size_t>(1, kb));
+}
+
+bool loadConfig(bool attachDatabase, Search::SearchOptions *options, int boardSize)
 {
     // An empty config path (e.g. a bare RELOADCONFIG) means "no external
     // config": appending it to the binary directory would name the directory
@@ -176,13 +211,13 @@ bool loadConfig(bool attachDatabase)
             return false;
         }
         MESSAGEL("Load config from " << pathToConsoleString(resolvedConfigPath));
-        success = Config::loadConfig(configFile, attachDatabase);
+        success = Config::loadConfig(configFile, attachDatabase, options, boardSize);
     }
     // Fallback to internal config if the external config failed to load.
     else if (allowInternalConfig) {
         if (!Config::InternalConfig.empty()) {
             std::istringstream internalConfig(Config::InternalConfig);
-            success = Config::loadConfig(internalConfig, attachDatabase);
+            success = Config::loadConfig(internalConfig, attachDatabase, options, boardSize);
         }
         else
             ERRORL("This version is not built with an internal config. "

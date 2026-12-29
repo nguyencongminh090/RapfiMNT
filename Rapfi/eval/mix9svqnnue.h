@@ -37,6 +37,23 @@ struct Weight;
 class Accumulator;
 
 #ifdef RAPFI_TESTS
+template <int OutSize, int InSize>
+struct StarBlockWeight;
+
+/// One evaluation with controlled group sums and a choice of two head addresses.
+struct ValueStep
+{
+    std::array<int32_t, 64> sums[9];
+    bool                    second = false;
+    std::array<int8_t, 64>  inputs[9], outputs[9];
+    std::array<float, 3>    scores;
+    int                     misses;
+
+    static void run(std::vector<ValueStep>        &steps,
+                    const StarBlockWeight<64, 64> &first,
+                    const StarBlockWeight<64, 64> &other);
+};
+
 /// Test hook: a copy of one perspective's accumulator state (tests/mix9svq_acc_tests.cpp).
 struct AccumulatorDump
 {
@@ -47,6 +64,7 @@ struct AccumulatorDump
     std::vector<std::array<int16_t, 32>> mapConv;        // [(N+2)^2]; the border ring is not state
     std::array<int32_t, 64>              global;
     std::array<int32_t, 64>              group[3][3];
+    std::array<std::array<int8_t, 64>, 9> groupOutput {};
 };
 
 /// Copy the state of one perspective of a mix9svq (VQ or dense) evaluator. False for other types.

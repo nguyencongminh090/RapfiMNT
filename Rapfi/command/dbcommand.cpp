@@ -58,15 +58,29 @@ bool checkLastMoveIsNotPass(Board &board)
     return false;
 }
 
+bool readCoord(std::istream &is, int &x, int &y)
+{
+    char comma;
+    return is >> x >> comma >> y && comma == ',';
+}
+
+void skipPosition(std::istream &in)
+{
+    in.clear();
+    for (std::string token; in >> token;) {
+        if (upperInplace(token) == "DONE")
+            break;
+    }
+}
+
 /// Parse a coord in form 'x,y' from in stream and check if the pos is legal.
 /// Legal means the pos must be an empty cell or an non-consecutive pass move.
 std::optional<Pos> parseLegalCoord(std::istream &is, Board &board)
 {
-    int  x = -2, y = -2;
-    char comma;
-    is >> x >> comma >> y;
-
-    Pos pos = inputCoordConvert(x, y, board.size(), Config::GeneralCfg.ioCoordMode);
+    int x, y;
+    Pos pos = readCoord(is, x, y)
+                  ? inputCoordConvert(x, y, board.size(), Config::GeneralCfg.ioCoordMode)
+                  : Pos::NONE;
     if (board.isLegal(pos)) {
         if (pos == Pos::PASS) {
             if (checkLastMoveIsNotPass(board))
@@ -318,6 +332,14 @@ void editDatabaseTVD(DBCommandContext &ctx)
     using namespace ::Database;
     int updateMask, newLabel, newValue, newDepth;
     ctx.in >> updateMask >> newLabel >> newValue >> newDepth;
+    // If a value is missing, the first number of the position is read in its place. The comma after
+    // that number shows it.
+    const int next = ctx.in ? ctx.in.peek() : 0;
+    if (next != std::char_traits<char>::eof() && !std::isspace(next)) {
+        ERRORL("Database record needs an update mask, a label, a value and a depth.");
+        skipPosition(ctx.in);
+        return;
+    }
     getDatabasePosition(ctx);
 
     if (ctx.storage && !Database::DatabaseCfg.search.readonlyMode) {
@@ -349,7 +371,10 @@ void editDatabaseText(DBCommandContext &ctx)
 {
     using namespace ::Database;
     std::string newText;
-    ctx.in >> std::ws >> std::quoted(newText);
+    if (!(ctx.in >> std::ws >> std::quoted(newText))) {
+        ERRORL("Comment text has no closing quote.");
+        return;
+    }
     getDatabasePosition(ctx);
 
     if (ctx.storage && !Database::DatabaseCfg.search.readonlyMode) {
@@ -477,15 +502,6 @@ parseDeleteFilter(std::istream &in)
 
 namespace {
 
-void discardDeletePosition(std::istream &in)
-{
-    in.clear();
-    for (std::string token; in >> token;) {
-        if (upperInplace(token) == "DONE")
-            break;
-    }
-}
-
 bool readDeletePosition(DBCommandContext &ctx)
 {
     ctx.board->newGame(ctx.options.rule);
@@ -498,14 +514,14 @@ bool readDeletePosition(DBCommandContext &ctx)
         std::istringstream grammar(token);
         if (!(grammar >> x >> comma >> y) || comma != ',' || !grammar.eof()) {
             ERRORL("Invalid database delete position token " << token);
-            discardDeletePosition(ctx.in);
+            skipPosition(ctx.in);
             return false;
         }
 
         std::istringstream coordStream(token);
         auto               pos = parseLegalCoord(coordStream, *ctx.board);
         if (!pos) {
-            discardDeletePosition(ctx.in);
+            skipPosition(ctx.in);
             return false;
         }
         ctx.board->move(ctx.options.rule, *pos);
@@ -530,7 +546,7 @@ void deleteDatabaseAll(DBCommandContext &ctx, bool getPosition, BranchScope scop
     if (firstChar == 'W' || firstChar == 'L' || firstChar == 'N') {
         auto parsedFilter = parseDeleteFilter(ctx.in);
         if (!parsedFilter) {
-            discardDeletePosition(ctx.in);
+            skipPosition(ctx.in);
             return;
         }
         deleteFilter = std::move(*parsedFilter);
@@ -544,7 +560,7 @@ void deleteDatabaseAll(DBCommandContext &ctx, bool getPosition, BranchScope scop
         upperInplace(token);
         if (token != "DONE") {
             ERRORL("Invalid database delete filter or position token " << token);
-            discardDeletePosition(ctx.in);
+            skipPosition(ctx.in);
             return;
         }
         ctx.board->newGame(ctx.options.rule);
@@ -556,7 +572,7 @@ void deleteDatabaseAll(DBCommandContext &ctx, bool getPosition, BranchScope scop
         std::string token;
         ctx.in >> token;
         ERRORL("Invalid database delete filter or position token " << token);
-        discardDeletePosition(ctx.in);
+        skipPosition(ctx.in);
         return;
     }
 

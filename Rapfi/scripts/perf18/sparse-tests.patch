@@ -1,0 +1,183 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -43,6 +43,9 @@
+ #endif
+ 
+ namespace Evaluation::mix9svq {
++#ifdef RAPFI_TESTS
++thread_local int visitedPackets;
++#endif
+ 
+ using namespace Evaluation;
+ using namespace Evaluation::mixnet;
+@@ -769,6 +772,9 @@
+                 for (int i = 0; i < InSize; i += 4) {
+                     int32_t word;
+                     std::memcpy(&word, input + i, sizeof(word));
++#ifdef RAPFI_TESTS
++                    ++visitedPackets;
++#endif
+                     auto in = I32Op::set1(word);
+                     for (int j = 0; j < B::NumBatch; ++j) {
+                         const int offset = row * InSize + i * Tile + j * B::RegWidth * 4;
+--- a/tests/mix9svq_value_tests.cpp
++++ b/tests/mix9svq_value_tests.cpp
+@@ -35,6 +35,7 @@
+ #include <vector>
+ 
+ namespace Evaluation::mix9svq {
++extern thread_local int visitedPackets;
+ template <int OutSize, int InSize>
+ struct StarBlockWeight
+ {
+@@ -505,10 +506,37 @@
+     checkGroups(steps[1], f->raw);
+ }
+ 
++void starBlock_sparsePackets_skipsOnlyZeros()
++{
++    const auto f = randomFixture(180);
++    for (unsigned mask : {0u, 1u, 0x8000u, 0x5555u, 0xaaaau, 0xfffeu, 0xffffu}) {
++        Vec input {}, out;
++        for (int i = 0; i < 16; ++i)
++            if (mask & (1u << i))
++                input[4 * i + (i % 4)] = 127;
++
++        alignas(64) int8_t storage[Dim + 1];
++        std::memcpy(storage + 1, input.data(), Dim);
++        mix9svq::visitedPackets = 0;
++#if defined(USE_AVX512) && defined(USE_VNNI)
++        mix9svq::starBlock(out.data(), storage + 1, f->loaded);
++#else
++        // AVX2 loads aligned inputs for its grouped accumulation check.
++        mix9svq::starBlock(out.data(), input.data(), f->loaded);
++#endif
++
++        assert(out == reference(f->raw, input));
++#if defined(USE_AVX512) && defined(USE_VNNI)
++        assert(mix9svq::visitedPackets == 2 * popcount(mask));
++#endif
++    }
++}
++
+ }  // namespace
+ 
+ void runMix9svqValueTests()
+ {
++    RUN_TEST(starBlock_sparsePackets_skipsOnlyZeros);
+     std::printf("-- mix9svq value head (EVAL-04) --\n");
+     RUN_TEST(updateGroupInput_firstUse_populatesAllLanes);
+     RUN_TEST(updateGroupInput_equalQuantizedBytes_hits);
+--- a/tests/mix9svq_policy_tests.cpp
++++ b/tests/mix9svq_policy_tests.cpp
+@@ -377,10 +377,37 @@
+     assert(runSoftmax(15, logits, std::vector<char>(225, 0), 1.0f) == logits);
+ }
+ 
++void evaluatePolicy_sparseTail_matchesScalar()
++{
++    auto f = makeCells(180);
++    for (int i = 0; i < 11; ++i)
++        f->cells[i].inner = (i == 10 ? 224 : i * 19);
++    // Uniform weights make the scalar oracle independent of SIMD packing.
++    std::fill_n(f->weight, PWDim * PolicyDim, 1);
++    std::fill_n(f->bias, PWDim, -30);
++    std::fill_n(f->outWeight, PWDim, 1.0f);
++    std::vector<float> scores(NumCells, -777.0f);
++
++    mix9svq::evaluatePolicyCells(scores.data(), f->cells, 11, f->mapConv, f->weight,
++                                 f->bias, f->outWeight, 1.0f);
++
++    for (int i = 0; i < 11; ++i) {
++        const auto cell = f->cells[i];
++        int sum = -30;
++        for (int value : f->mapConv[cell.outer])
++            sum += std::max(value, 0);
++        assert(scores[cell.inner] == PWDim * std::max(sum, 0) + 1);
++        scores[cell.inner] = -777.0f;
++    }
++    for (float score : scores)
++        assert(score == -777.0f);
++}
++
+ }  // namespace
+ 
+ void runMix9svqPolicyTests()
+ {
++    RUN_TEST(evaluatePolicy_sparseTail_matchesScalar);
+     std::printf("-- mix9svq policy head (EVAL-05) --\n");
+     RUN_TEST(evaluatePolicyCells_countsCoveringAllTails_matchesSingleCellReferenceBitwise);
+     RUN_TEST(evaluatePolicyCells_extremeFeaturesAndWeights_matchesSingleCellReferenceBitwise);
+--- a/tests/mix9svq_acc_tests.cpp
++++ b/tests/mix9svq_acc_tests.cpp
+@@ -1036,10 +1036,70 @@
+     }
+ }
+ 
++void evaluateValue_edgeAndCenter_matchesScalar()
++{
++    auto ev = makeEvaluator(vqNet(), 15);
++    Line line(15, *ev);
++    for (Pos p : {Pos(0, 0), Pos(14, 7), Pos(7, 7)})
++        line.play(p);
++    checkBoth(line, vqNet());
++}
++
++void evaluateValue_undoSibling_identical()
++{
++    auto ev = makeEvaluator(denseNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(7, 7));
++    line.play(Pos(14, 14));
++    checkBoth(line, denseNet());
++    line.undo();
++    line.play(Pos(0, 14));
++    checkBoth(line, denseNet());
++}
++
++void evaluateValue_extremeWeights_exact()
++{
++    auto ev = makeEvaluator(extremeNet(), 15);
++    Line line(15, *ev);
++    for (Pos p : {Pos(0, 7), Pos(7, 7), Pos(7, 0), Pos(7, 14)})
++        line.play(p);
++    checkBoth(line, extremeNet());
++}
++
++void evaluatePolicy_bothPerspectives_exact()
++{
++    auto ev = makeEvaluator(wrapNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(0, 0));
++    line.play(Pos(7, 7));
++    checkBoth(line, wrapNet(), true);
++}
++
++void evaluatePolicy_emptyMask_safe()
++{
++    auto ev = makeEvaluator(vqNet(), 15);
++    Line line(15, *ev);
++    line.play(Pos(7, 7));
++    PolicyBuffer buffer(15);
++    for (int i = 0; i < 225; ++i)
++        buffer(i) = -777.0f;
++
++    ev->evaluatePolicy(line.board, buffer);
++
++    for (int i = 0; i < 225; ++i)
++        assert(buffer(i) == -777.0f);
++    checkBoth(line, vqNet(), true);
++}
++
+ }  // namespace
+ 
+ void runMix9svqAccTests()
+ {
++    RUN_TEST(evaluateValue_edgeAndCenter_matchesScalar);
++    RUN_TEST(evaluateValue_undoSibling_identical);
++    RUN_TEST(evaluateValue_extremeWeights_exact);
++    RUN_TEST(evaluatePolicy_bothPerspectives_exact);
++    RUN_TEST(evaluatePolicy_emptyMask_safe);
+     RUN_TEST(move_emptyAndSingletonGroups_matchOracle);
+     RUN_TEST(move_oddGroupTail_preservesNextGroup);
+     RUN_TEST(move_pairedOutputs_wrapBeforeRelu);

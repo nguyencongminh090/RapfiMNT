@@ -1,0 +1,14 @@
+--- a/search/movepick.cpp
++++ b/search/movepick.cpp
+@@ -962,4 +962,5 @@
+
+     case MAIN_REMAINDER:
++        ++Perf10::current().list[domain].sorts;
+         fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
+         curMove = moves + 1;
+@@ -968,4 +969,5 @@
+
+     case MAIN_REMAINDER_2:
++        ++Perf10::current().list[domain].sorts;
+         fastPartialSort(moves, endMove, 0, ScoredMove::ScoreComparator {});
+         curMove = moves + 2;

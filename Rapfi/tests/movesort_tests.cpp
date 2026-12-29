@@ -973,9 +973,10 @@ class MockPolicyEvaluator : public Evaluation::Evaluator
 public:
     using PolicyFn = std::function<float(const Board &, Pos)>;
 
-    MockPolicyEvaluator(int boardSize, Rule rule, PolicyFn fn)
+    MockPolicyEvaluator(int boardSize, Rule rule, PolicyFn fn, Score bias = 0)
         : Evaluator(boardSize, rule)
         , policyFn(std::move(fn))
+        , bias(bias)
     {}
 
     void                  initEmptyBoard() override {}
@@ -987,6 +988,7 @@ public:
                         Evaluation::PolicyBuffer &policyBuffer,
                         Evaluation::AccLevel) override
     {
+        policyBuffer.setScoreBias(bias);
         for (int y = 0; y < boardSize; y++) {
             for (int x = 0; x < boardSize; x++) {
                 if (policyBuffer.getComputeFlag(x, y))
@@ -997,6 +999,7 @@ public:
 
 private:
     PolicyFn policyFn;
+    Score    bias;
 };
 
 struct ScopedThreadEvaluator
@@ -1123,6 +1126,184 @@ std::vector<EmittedMove> drainMainPicker(Rule                             rule,
             assert(mp.hasPolicyScore() == expectPolicy);
     }
     return out;
+}
+
+#ifdef USE_AVX512
+void candidateRows_everySize_matchIndividualCells()
+{
+    for (int size = 1; size <= MAX_BOARD_SIZE; ++size) {
+        Board board(size, CandidateRange::SQUARE3_LINE4);
+        board.newGame(STANDARD);
+        board.move(STANDARD, Pos(size - 1, size - 1));
+        const auto candidates = board.candidateIterSet();
+        for (int y = 0; y < size; ++y) {
+            const int  x    = std::max(0, size - 16);
+            const auto mask = candidates.row(y);
+            const auto rows = board.patternRows<16>(Pos(x, y));
+
+            for (int i = 0; i < MAX_BOARD_SIZE; ++i)
+                assert(bool(mask & (1u << i)) == candidates.test(Pos(i, y)));
+            for (int i = x; i < size; ++i)
+                for (int dir = 0; dir < 4; ++dir)
+                    for (Color side : {BLACK, WHITE})
+                        assert(rows[i - x][dir][side] == board.pattern(Pos(i, y), side, dir));
+        }
+    }
+}
+
+void scores_maskedCellsWithBias_matchScalar()
+{
+    Evaluation::PolicyBuffer policy(MAX_BOARD_SIZE);
+    const Pos                first(MAX_BOARD_SIZE - 16, MAX_BOARD_SIZE - 1);
+    policy.setScoreBias(53);
+    for (int i = 0; i < 16; i += 2)
+        policy[Pos(first + i)] = i ? (i - 7) * 0.071f : 1023.0f;
+
+    int actual[16];
+    _mm512_storeu_si512(actual, policy.scores(first, 0x5555));
+
+    for (int i = 0; i < 16; i += 2)
+        assert(actual[i] == policy.score(Pos(first + i)));
+}
+
+void orderingBonuses_signedContinuationsAndBothTypes_matchScalar()
+{
+    for (Rule rule : {FREESTYLE, STANDARD, RENJU}) {
+        for (Color side : {BLACK, WHITE}) {
+            Board board(MAX_BOARD_SIZE);
+            board.newGame(rule);
+            if (side == WHITE)
+                board.move(rule, Pos(1, 2));
+            board.move(rule, Pos(0, 1));
+            board.move(rule, Pos(1, 1));
+            auto hist = std::make_unique<Search::MainHistory>();
+            hist->clear(rule);
+            const Pos first(MAX_BOARD_SIZE - 16, MAX_BOARD_SIZE - 1);
+            const int values[] = {-10692, 10692, -1, 1, -128, 127, -5321, 5311};
+            for (int i = 0; i < 16; ++i) {
+                hist->update(board, Pos(first + i), Search::HIST_ATTACK, values[i % 8]);
+                hist->update(board, Pos(first + i), Search::HIST_QUIET, values[(i + 2) % 8]);
+            }
+            const auto rows = hist->continuationRows(board);
+            for (unsigned mask : {0u, 0xffffu, 0x5555u}) {
+                int actual[16];
+                _mm512_storeu_si512(actual, hist->orderingBonuses(side, first, rows, mask));
+
+                for (int i = 0; i < 16; ++i) {
+                    auto type = mask & (1u << i) ? Search::HIST_ATTACK : Search::HIST_QUIET;
+                    assert(actual[i] == hist->orderingBonus(side, Pos(first + i), type, rows));
+                }
+            }
+        }
+    }
+}
+
+void setCandidateFlags_sparseAndFullBoards_matchCandidateSet()
+{
+    for (int size = 1; size <= MAX_BOARD_SIZE; ++size) {
+        for (auto range : {CandidateRange::SQUARE3_LINE4, CandidateRange::FULL_BOARD}) {
+            Board board(size, range);
+            board.newGame(FREESTYLE);
+            board.move(FREESTYLE, Pos(size - 1, size - 1));
+            const auto               candidates = board.candidateIterSet();
+            Evaluation::PolicyBuffer policy(size);
+            policy.setComputeFlagForAllCell(board);
+
+            const bool any = policy.setCandidateFlags(candidates);
+
+            assert(any == (candidates.count() != 0));
+            FOR_EVERY_POSITION(&board, p)
+            {
+                assert(policy.getComputeFlag(p.x(), p.y()) == candidates.test(p));
+            }
+        }
+    }
+}
+#endif
+
+void checkMainRows(bool network)
+{
+    auto *thread = Search::Engine.main();
+    for (int size : {5, 11, 15, 16, 17, 20, MAX_BOARD_SIZE}) {
+        for (auto range : {CandidateRange::SQUARE3_LINE4, CandidateRange::FULL_BOARD}) {
+            for (bool pass : {false, true}) {
+                const Rule rule  = RENJU;
+                auto       score = [](const Board &, Pos p) {
+                    if (p.x() == 0)
+                        return 1023.0f;
+                    if (p.x() == 1)
+                        return -1023.0f;
+                    return float((p.x() + p.y()) % 7 - 3) * 0.07f;
+                };
+                ScopedThreadEvaluator guard(
+                    thread,
+                    network ? std::make_unique<MockPolicyEvaluator>(size, rule, score, -13)
+                            : nullptr);
+                Board src(size, range);
+                src.newGame(rule);
+                src.move(rule, Pos(size - 2, size - 2));
+                src.move(rule, Pos(size - 1, size - 2));
+                if (pass)
+                    src.move(rule, Pos::PASS);
+                Board board(src, thread);
+                auto  hist = std::make_unique<Search::MainHistory>();
+                hist->clear(rule);
+                FOR_EVERY_CAND_POS(&board, p)
+                {
+                    hist->update(board, p, Search::HIST_QUIET, p.x() % 2 ? -10692 : 10692);
+                }
+                Search::CounterMoveHistory cm;
+                cm.init({Pos(size - 1, size - 1), NONE});
+                const Search::MoveHistoryScoring scoring {hist.get(), &cm, 67};
+                const Pos                        tt(size - 2, size - 1);
+                const auto                       expected =
+                    referenceMainSequence(rule, board, tt, scoring, thread->evaluator.get());
+
+                const auto actual = drainMainPicker(rule, board, tt, scoring, network);
+
+                assert(actual == expected);
+            }
+        }
+    }
+}
+
+void generateClassicalMain_rowEdgesAndPassHistory_matchesEagerPicker()
+{
+    checkMainRows(false);
+}
+
+void generateEvaluatorMain_biasedPolicyAndRowEdges_matchesEagerPicker()
+{
+    checkMainRows(true);
+}
+
+void movePicker_tiedPrefixAndNegativeTail_matchesEagerOrder()
+{
+    auto *thread = Search::Engine.main();
+    for (int size : {4, 8, 11, 12, 15, 18, MAX_BOARD_SIZE}) {
+        for (int positive : {0, 1, 3, 8, MAX_MOVES}) {
+            auto score = [positive](const Board &, Pos p) {
+                if (p.moveIndex() < positive)
+                    return p.x() % 2 ? 0.0f : 1023.96875f;
+                return p.y() % 2 ? -1024.0f : -5.0f;
+            };
+            ScopedThreadEvaluator guard(
+                thread,
+                std::make_unique<MockPolicyEvaluator>(size, STANDARD, score));
+            Board src(size, CandidateRange::FULL_BOARD);
+            src.newGame(STANDARD);
+            Board board(src, thread);
+            for (Pos tt : {Pos::NONE, Pos(0, 0), Pos(2, 0), Pos(0, 1)}) {
+                const auto expected =
+                    referenceMainSequence(STANDARD, board, tt, {}, thread->evaluator.get());
+
+                const auto actual = drainMainPicker(STANDARD, board, tt, {}, true);
+
+                assert(expected.size() == size_t(size * size));
+                assert(actual == expected);
+            }
+        }
+    }
 }
 
 void movePicker_evaluatorMainLazyRemainder_emitsExactSameSequenceAsEagerSort()
@@ -1532,6 +1713,15 @@ void runMoveSortTests()
     RUN_TEST(radixSortByPolicy_preservesScoreFieldBits);
     RUN_TEST(radixSortByScore_ascendingPosList_matchesFourPassAndStdSortByteIdentical);
     RUN_TEST(radixSortByScore_unsortedAndDuplicatePosList_fallsBackToFourPassAndMatchesReference);
+#ifdef USE_AVX512
+    RUN_TEST(candidateRows_everySize_matchIndividualCells);
+    RUN_TEST(scores_maskedCellsWithBias_matchScalar);
+    RUN_TEST(orderingBonuses_signedContinuationsAndBothTypes_matchScalar);
+    RUN_TEST(setCandidateFlags_sparseAndFullBoards_matchCandidateSet);
+#endif
+    RUN_TEST(generateClassicalMain_rowEdgesAndPassHistory_matchesEagerPicker);
+    RUN_TEST(generateEvaluatorMain_biasedPolicyAndRowEdges_matchesEagerPicker);
+    RUN_TEST(movePicker_tiedPrefixAndNegativeTail_matchesEagerOrder);
     RUN_TEST(movePicker_evaluatorMainLazyRemainder_emitsExactSameSequenceAsEagerSort);
     RUN_TEST(generateClassicalMain_withAndWithoutPolicyCrossAndHistory_matchesReferencePicker);
 

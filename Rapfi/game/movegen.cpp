@@ -1,6 +1,7 @@
 /*
  *  Rapfi, a Gomoku/Renju playing engine supporting piskvork protocol.
  *  Copyright (C) 2022  Rapfi developers
+ *  Modified 2026-12-28 for SEARCH-24 (Freestyle four-three completion).
  *
  *  This program is free software: you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
@@ -21,6 +22,7 @@
 #include "board.h"
 #include "pattern.h"
 #include "scopedmove.h"
+#include "wincheck.h"
 
 #include <algorithm>
 #include <optional>
@@ -540,6 +542,9 @@ ScoredMove *findF3LineDefence(const Board &board,
 template <Rule R>
 Pos findB4InLine(const Board &board, Color oppo, Pos b4Pos, int dir)
 {
+    if constexpr (R == FREESTYLE)
+        return b4Pos + freestyleFourCompletionOffset(board, b4Pos, oppo, dir) * DIRECTION[dir];
+
     // F4 in Renju is judged as OL, but it should be a valid defence
     auto checkRenjuF4 = [dir, &board](Pos pos) {
         auto      lineKey = board.getKeyAt<Rule::STANDARD>(pos, dir);
@@ -553,11 +558,9 @@ Pos findB4InLine(const Board &board, Color oppo, Pos b4Pos, int dir)
         return board.pattern(b4Pos, oppo, dir) == F5;
     };
 
-    // A block four has a single five-completing square. Scan backward first: if the nearest
-    // candidate there is an overline (a fake B4 that makes six, not five, under Standard/Renju)
-    // the checkNotOverlineB4 gate rejects it and we fall through to the forward scan. Because
-    // the completion is unique, reaching the forward scan means the real completion lies that
-    // way, so its candidate is always a genuine five and needs no overline gate.
+    // The completion is unique, but the first four behind the attack may belong to
+    // another five. For Standard and Renju, verify that the backward candidate makes
+    // exactly five through b4Pos. Otherwise the completion must be on the forward ray.
     int i, j;
     Pos pos = b4Pos;
     for (i = 0; i < MaxFindDist; i++) {
@@ -568,7 +571,7 @@ Pos findB4InLine(const Board &board, Color oppo, Pos b4Pos, int dir)
         else if (piece == EMPTY
                  && (board.pattern(pos, oppo, dir) == B4 || board.pattern(pos, oppo, dir) == B4S
                      || R == RENJU && board.pattern4(pos, oppo) == FORBID && checkRenjuF4(pos))) {
-            if (R == FREESTYLE || checkNotOverlineB4(pos))
+            if (checkNotOverlineB4(pos))
                 return pos;
         }
         break;

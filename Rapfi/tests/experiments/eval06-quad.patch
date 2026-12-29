@@ -1,0 +1,411 @@
+diff --git a/eval/mix9svqnnue.cpp b/eval/mix9svqnnue.cpp
+index eafce2d..2b91c3d 100644
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -840,6 +840,144 @@ void starBlock(int8_t                                       output[ValueDim],
+     starBlockImpl<ValueDim, FeatureDim>(output, input, weights);
+ }
+
++#ifdef RAPFI_TESTS
++// Build two heads with different buckets and an identical feature mapping. Only
++// the direct features change, so a corner move on a 21x21 board touches one group.
++using Scores = std::array<float, 3>;
++std::array<Scores, 5> traceValueHead(const StarBlockWeight<64, 64> &first,
++                                     const StarBlockWeight<64, 64> &second,
++                                     AccumulatorDump               &empty,
++                                     AccumulatorDump               &moved)
++{
++    auto w = std::make_unique<Weight<VQMapping>>();
++    for (int m = 0; m < 2; ++m) {
++        for (int i = 0; i < ShapeNum; ++i)
++            w->mapping.indices[m][i] = i % 11;
++        for (int r = 0; r < 11; ++r)
++            for (int c = FeatDWConvDim; c < FeatureDim; ++c)
++                w->mapping.rows[m][r][c] = (13 * r + 7 * c + m) % 37;
++    }
++    auto prepare = [](Head &h, const auto &raw) {
++        auto &b        = h.buckets[0];
++        b.value_corner = b.value_edge = b.value_center = b.value_quad = raw;
++        for (int i = 0; i < ValueDim; ++i) {
++            // Average four adjacent quadrant bytes per channel, then mix all channels.
++            for (int j = 0; j < 4; ++j)
++                b.value_l1.weight[i * (FeatureDim + 4 * ValueDim) + FeatureDim + 4 * i + j] = 32;
++            b.value_l2.weight[i * ValueDim + i] = 127;
++            for (int r = 0; r < 3; ++r)
++                b.value_l3.weight[r * ValueDim + i] = (i + 1) * (r + 1) % 31 - 15;
++        }
++        MixWeightLoader<VQMapping>().preprocess(h);
++    };
++    auto other = std::make_unique<Head>();
++    prepare(w->head, first);
++    prepare(*other, second);
++    auto read = [](Accumulator &acc, const Head &h) {
++        auto [win, loss, draw] = acc.evaluateValue(h);
++        return Scores {win, loss, draw};
++    };
++    Accumulator acc(21), fresh(21);
++    acc.clear(*w);
++    fresh.clear(*w);
++    acc.dump(empty);
++    auto start = read(acc, w->head);
++    acc.move(*w, BLACK, 0, 0);
++    acc.dump(moved);
++    auto child   = read(acc, w->head);
++    auto swapped = read(acc, *other);
++    acc.undo();
++    return {start, child, swapped, read(acc, *other), read(fresh, *other)};
++}
++#endif
++
++// Adapted 2026-12-26 from Momoku ec762459, backend_avx512.cpp, starBlock4
++// and accumTile4U7. Copyright (C) 2024-2026 Momoku contributors.
++// SPDX-License-Identifier: GPL-3.0-only
++// Uses Rapfi's row order, down bias and SIMD primitives.
++// With PGO, inlining here delayed all four up packs and spilled 40 ZMM vectors.
++#ifdef USE_AVX512
++NO_INLINE
++#endif
++void starBlockQuad(int8_t output[4 * ValueDim],
++                   const int8_t (&input)[2][2][ValueDim],
++                   const StarBlockWeight<ValueDim, ValueDim> &w)
++{
++#ifdef USE_AVX512
++    static_assert(ValueDim == 64 && StarBlockWeight<ValueDim, ValueDim>::UpTile == 64);
++    using R    = I32Op::R;
++    using Pack = simd::detail::VecPack<int16_t, int8_t, IT>;
++    using Tile = int32_t[4][ValueDim];
++    auto project =
++        [](Tile &out, const auto &in, const int8_t *weight, const int32_t *bias, auto down) {
++            R acc[4][4];
++            for (int j = 0; j < 4; ++j) {
++                const auto b = I32LS::load(bias + j * 16);
++                for (auto &lane : acc)
++                    lane[j] = b;
++            }
++            for (int i = 0; i < ValueDim; i += 4) {
++                R packets[4];
++                for (int q = 0; q < 4; ++q) {
++                    int32_t word;
++                    std::memcpy(&word, in[q / 2][q % 2] + i, sizeof(word));
++                    packets[q] = I32Op::set1(word);
++                }
++                for (int j = 0; j < 4; ++j) {
++                    const auto weights = I8LS::load(weight + i * ValueDim + j * 64);
++                    for (int q = 0; q < 4; ++q) {
++    #ifndef USE_VNNI
++                        if constexpr (decltype(down)::value)
++                            I8Op::dot4_i8i8_accum(acc[q][j], packets[q], weights);
++                        else
++    #endif
++                            I8Op::dot4_u7i8_accum(acc[q][j], packets[q], weights);
++                    }
++                }
++            }
++            for (int q = 0; q < 4; ++q)
++                for (int j = 0; j < 4; ++j)
++                    I32LS::store(out[q] + j * 16, acc[q][j]);
++        };
++
++    alignas(Alignment) Tile   acc;
++    alignas(Alignment) int8_t dots[2][2][ValueDim];
++    R                         lo[4];
++    for (int row = 0; row < 2 * ValueDim; row += ValueDim) {
++        // Load-time permutation already accounts for the lane-local up packs.
++        auto up = [&](const auto &fc) {
++            project(acc, input, fc.weight + row * ValueDim, fc.bias + row, std::false_type {});
++        };
++        alignas(Alignment) int8_t a[4][ValueDim];
++        up(w.value_corner_up1);
++        for (int q = 0; q < 4; ++q)
++            simd::crelu<ValueDim, 128, false, Alignment, IT, true>(a[q], acc[q]);
++        up(w.value_corner_up2);
++        for (int q = 0; q < 4; ++q) {
++            alignas(Alignment) int8_t b[ValueDim];
++            simd::crelu<ValueDim, 128, true, Alignment, IT, true>(b, acc[q]);
++            auto pairs = I16Op::srai<7>(I8Op::dot2_u7i8(I8LS::load(a[q]), I8LS::load(b)));
++            if (row == 0)
++                lo[q] = pairs;
++            else {
++                auto d = Pack::packs_permuted(lo[q], pairs);
++    #ifdef USE_VNNI
++                // The loader has already subtracted 128 * row sum from the down bias.
++                d = I8Op::xor_(d, I8Op::set1(-128));
++    #endif
++                I8LS::store(dots[q / 2][q % 2], d);
++            }
++        }
++    }
++    project(acc, dots, w.value_corner_down.weight, w.value_corner_down.bias, std::true_type {});
++    for (int q = 0; q < 4; ++q)
++        simd::crelu<ValueDim, 128>(output + q * ValueDim, acc[q]);
++#else
++    for (int q = 0; q < 4; ++q)
++        starBlock(output + q * ValueDim, input[q / 2][q % 2], w);
++#endif
++}
++
+ MovePlan::MovePlan(int size, int x, int y, const int8_t *groupIndex, const int8_t *groupEnd)
+ {
+     const int stride = size + 2;
+@@ -1215,10 +1353,7 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Head &head)
+     }
+
+     // quadrant linear layer
+-    starBlock(layer0 + FeatureDim + 0 * ValueDim, group2[0][0], bucket.value_quad);
+-    starBlock(layer0 + FeatureDim + 1 * ValueDim, group2[0][1], bucket.value_quad);
+-    starBlock(layer0 + FeatureDim + 2 * ValueDim, group2[1][0], bucket.value_quad);
+-    starBlock(layer0 + FeatureDim + 3 * ValueDim, group2[1][1], bucket.value_quad);
++    starBlockQuad(layer0 + FeatureDim, group2, bucket.value_quad);
+
+     // linear 1
+     alignas(Alignment) int32_t layer1i32[ValueDim];
+diff --git a/tests/mix9svq_value_tests.cpp b/tests/mix9svq_value_tests.cpp
+index b3cc720..2fc9032 100644
+--- a/tests/mix9svq_value_tests.cpp
++++ b/tests/mix9svq_value_tests.cpp
+@@ -23,6 +23,7 @@
+
+ #include "testutil.h"
+
++#include "../eval/mix9svqnnue.h"
+ #include "../eval/mixcommon.h"
+
+ #include <algorithm>
+@@ -46,6 +47,14 @@ struct StarBlockWeight
+ };
+ void preprocessStarBlock(StarBlockWeight<64, 64> &weights);
+ void starBlock(int8_t output[64], const int8_t input[64], const StarBlockWeight<64, 64> &weights);
++void starBlockQuad(int8_t output[256],
++                   const int8_t (&input)[2][2][64],
++                   const StarBlockWeight<64, 64> &weights);
++using Scores = std::array<float, 3>;
++std::array<Scores, 5> traceValueHead(const StarBlockWeight<64, 64> &first,
++                                     const StarBlockWeight<64, 64> &second,
++                                     AccumulatorDump               &empty,
++                                     AccumulatorDump               &moved);
+ }  // namespace Evaluation::mix9svq
+
+ namespace {
+@@ -245,11 +254,165 @@ void preprocessStarBlock_downProjection_biasFoldedOnlyWithVnni()
+     }
+ }
+
++using Quad = std::array<Vec, 4>;
++
++Quad runQuad(const Fixture &f, const Quad &inputs)
++{
++    alignas(64) int8_t pooled[2][2][Dim], out[4 * Dim];
++    for (int q = 0; q < 4; ++q)
++        std::memcpy(pooled[q / 2][q % 2], inputs[q].data(), Dim);
++    mix9svq::starBlockQuad(out, pooled, f.loaded);
++    Quad result;
++    for (int q = 0; q < 4; ++q)
++        std::memcpy(result[q].data(), out + q * Dim, Dim);
++    return result;
++}
++
++void starBlockQuad_distinctInputs_preservesLaneOrder()
++{
++    auto f = std::make_unique<Fixture>();
++    for (int i = 0; i < Dim; ++i) {
++        f->raw.value_corner_up1.weight[2 * i * Dim + i] = 127;
++        f->raw.value_corner_up2.bias[2 * i]             = 127 * 128;
++        f->raw.value_corner_down.weight[i * Dim + i]    = 127;
++    }
++    f->load();
++    // Check each lane alone, including both sides of the tile boundary, then all four.
++    for (int active = 0; active <= 4; ++active) {
++        Quad input {}, expected {};
++        for (int q = 0; q < 4; ++q) {
++            if (active == q || active == 4) {
++                const int col    = std::array<int, 4> {0, 31, 32, 63}[q];
++                input[q][col]    = int8_t(40 + q);
++                expected[q][col] = int8_t(37 + q);
++            }
++        }
++        const auto actual = runQuad(*f, input);
++        assert(actual == expected);
++    }
++}
++
++void starBlockQuad_seededWeights_matchesFourScalarCalls()
++{
++    std::mt19937 rng(606);
++    for (int seed = 0; seed < 32; ++seed) {
++        const auto f = randomFixture(seed);
++        for (int i = 0; i < 8; ++i) {
++            Quad input, expected;
++            for (int q = 0; q < 4; ++q) {
++                input[q]    = randomInput(rng);
++                expected[q] = reference(f->raw, input[q]);
++            }
++            const auto actual = runQuad(*f, input);
++            assert(actual == expected);
++        }
++    }
++}
++
++void starBlockQuad_extremeBiasAndSigns_matchesScalar()
++{
++    std::mt19937 rng(62);
++    auto         f = std::make_unique<Fixture>();
++    fill(f->raw, rng, 5000000, 32768);
++    for (int r = 0; r < 2 * Dim; ++r) {
++        f->raw.value_corner_up1.bias[r] = 5000000;
++        f->raw.value_corner_up2.bias[r] = (r & 2) ? -5000000 : 5000000;
++    }
++    f->load();
++    Quad input {{Vec {}, Vec {}, randomInput(rng), randomInput(rng)}}, expected;
++    input[1].fill(127);
++    for (int q = 0; q < 4; ++q)
++        expected[q] = reference(f->raw, input[q]);
++    const auto actual = runQuad(*f, input);
++    assert(actual == expected);
++}
++
++void starBlockQuad_preprocessedWeights_matchesFourExistingCalls()
++{
++    std::mt19937 rng(63);
++    const auto   f = randomFixture(42);
++    Quad         input, expected;
++    for (int q = 0; q < 4; ++q) {
++        input[q]    = randomInput(rng);
++        expected[q] = run(*f, input[q]);
++    }
++    const auto actual = runQuad(*f, input);
++    assert(actual == expected);
++}
++
++// Independent value head for traceValueHead's synthetic network. Average horizontally
++// first, rounding up after each pair. Keep the four quadrant slices in row-major order.
++mix9svq::Scores scalarHead(const Block &raw, const mix9svq::AccumulatorDump &state)
++{
++    Vec groups[3][3];
++    for (int y = 0; y < 3; ++y)
++        for (int x = 0; x < 3; ++x) {
++            Vec input;
++            for (int i = 0; i < Dim; ++i)
++                input[i] = int8_t(std::clamp(state.group[y][x][i] >> 5, 0, 127));
++            groups[y][x] = reference(raw, input);
++        }
++
++    int scores[3] {};
++    for (int q = 0; q < 4; ++q) {
++        const int y = q / 2, x = q % 2;
++        Vec       pooled;
++        for (int i = 0; i < Dim; ++i) {
++            auto pair = [&](int row) {
++                return (groups[row][x][i] + groups[row][x + 1][i] + 1) / 2;
++            };
++            pooled[i] = int8_t((pair(y) + pair(y + 1) + 1) / 2);
++        }
++        const Vec quad = reference(raw, pooled);
++        for (int j = 0; j < 16; ++j) {
++            int sum = 0;
++            for (int k = 0; k < 4; ++k)
++                sum += quad[4 * j + k];
++            const int layer2 = (sum / 4) * 127 / 128;
++            for (int r = 0; r < 3; ++r)
++                scores[r] += layer2 * ((16 * q + j + 1) * (r + 1) % 31 - 15);
++        }
++    }
++    return {scores[0] / 16384.f, scores[1] / 16384.f, scores[2] / 16384.f};
++}
++
++void evaluateValue_oneChangedGroup_matchesUnbatchedHead()
++{
++    const auto               a = randomFixture(64), b = randomFixture(65);
++    mix9svq::AccumulatorDump empty, moved;
++    const auto               values   = mix9svq::traceValueHead(a->raw, b->raw, empty, moved);
++    const auto               expected = scalarHead(a->raw, moved);
++    assert(values[0] != values[1]);
++    for (int y = 0; y < 3; ++y)
++        for (int x = 0; x < 3; ++x)
++            assert((empty.group[y][x] != moved.group[y][x]) == (y == 0 && x == 0));
++    assert(std::memcmp(values[1].data(), expected.data(), 3 * sizeof(float)) == 0);
++}
++
++void evaluateValue_bucketChangeAndUndo_matchesFreshEvaluation()
++{
++    const auto               a = randomFixture(66), b = randomFixture(67);
++    mix9svq::AccumulatorDump empty, moved;
++    const auto               values   = mix9svq::traceValueHead(a->raw, b->raw, empty, moved);
++    const auto               changed  = scalarHead(b->raw, moved);
++    const auto               restored = scalarHead(b->raw, empty);
++    assert(values[1] != values[2]);
++    assert(std::memcmp(values[2].data(), changed.data(), 3 * sizeof(float)) == 0);
++    assert(std::memcmp(values[3].data(), restored.data(), 3 * sizeof(float)) == 0);
++    assert(std::memcmp(values[3].data(), values[4].data(), 3 * sizeof(float)) == 0);
++}
++
+ }  // namespace
+
+ void runMix9svqValueTests()
+ {
+     std::printf("-- mix9svq value head (EVAL-04) --\n");
++    RUN_TEST(starBlockQuad_distinctInputs_preservesLaneOrder);
++    RUN_TEST(starBlockQuad_seededWeights_matchesFourScalarCalls);
++    RUN_TEST(starBlockQuad_extremeBiasAndSigns_matchesScalar);
++    RUN_TEST(starBlockQuad_preprocessedWeights_matchesFourExistingCalls);
++    RUN_TEST(evaluateValue_oneChangedGroup_matchesUnbatchedHead);
++    RUN_TEST(evaluateValue_bucketChangeAndUndo_matchesFreshEvaluation);
+     RUN_TEST(starBlock_randomWeightsAndInputs_matchesScalarReference);
+     RUN_TEST(starBlock_boundaryInputs_matchesScalarReference);
+     RUN_TEST(starBlock_extremeWeightsAndBiases_matchesScalarReference);
+diff --git a/tests/quad_bench.cpp b/tests/quad_bench.cpp
+new file mode 100644
+index 0000000..97cd441
+--- /dev/null
++++ b/tests/quad_bench.cpp
+@@ -0,0 +1,51 @@
++// Standalone EVAL-06 kernel comparison. Build separately from rapfi_tests.
++#include "mix9svq_value_tests.cpp"
++
++int main(int argc, char **argv)
++{
++    // Cross-build comparison of every quadrant byte and the five W/L/D triples.
++    if (argc == 2 && std::string(argv[1]) == "trace") {
++        std::mt19937 rng(606);
++        for (int seed = 0; seed < 32; ++seed) {
++            const auto a = randomFixture(seed), b = randomFixture(seed + 32);
++            for (int i = 0; i < 8; ++i) {
++                Quad inputs;
++                for (auto &v : inputs)
++                    v = randomInput(rng);
++                const auto result = runQuad(*a, inputs);
++                for (int q = 0; q < 4; ++q) {
++                    if (result[q] != run(*a, inputs[q]))
++                        return 2;
++                    std::fwrite(result[q].data(), 1, Dim, stdout);
++                }
++            }
++            mix9svq::AccumulatorDump empty, moved;
++            for (auto scores : mix9svq::traceValueHead(a->raw, b->raw, empty, moved))
++                std::fwrite(scores.data(), sizeof(float), scores.size(), stdout);
++        }
++        return std::ferror(stdout) ? 3 : 0;
++    }
++
++    if (argc != 2 || (std::string(argv[1]) != "four" && std::string(argv[1]) != "batch"))
++        return 1;
++    const bool         batch = std::string(argv[1]) == "batch";
++    const auto         f     = randomFixture(607);
++    std::mt19937       rng(608);
++    alignas(64) int8_t input[32][2][2][Dim], out[4 * Dim];
++    for (auto &position : input)
++        for (auto &row : position)
++            for (auto &v : row)
++                std::memcpy(v, randomInput(rng).data(), Dim);
++
++    uint64_t check = 0;
++    for (int repeat = 0; repeat < 32768; ++repeat)
++        for (auto &position : input) {
++            if (batch)
++                mix9svq::starBlockQuad(out, position, f->loaded);
++            else
++                for (int q = 0; q < 4; ++q)
++                    mix9svq::starBlock(out + q * Dim, position[q / 2][q % 2], f->loaded);
++            check = 31 * check + out[repeat % (4 * Dim)];
++        }
++    std::printf("%llu\n", static_cast<unsigned long long>(check));
++}

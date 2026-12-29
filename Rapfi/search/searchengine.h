@@ -27,6 +27,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class Board;  // forward declaration
@@ -96,6 +97,7 @@ struct SearchContext
     /// Current search options. Non-search operations (e.g. gomocup TRACE
     /// handlers) may assign this directly without a reset().
     SearchOptions options;
+    std::optional<Time> playOrigin;  ///< Command receipt for timed foreground AB only.
     /// Is in pondering mode? (read by the protocol thread while search runs)
     std::atomic_bool inPonder;
 
@@ -185,7 +187,8 @@ public:
     void setNumThreads(size_t numThreads);
     /// Setup current searcher to a search algorithm.
     /// @param searcher The unique ptr to a search, must not be nullptr.
-    void setupSearcher(std::unique_ptr<Searcher> searcher);
+    /// Skip copying the old limit if the caller will apply a fresh budget.
+    void setupSearcher(std::unique_ptr<Searcher> searcher, bool inheritMemoryLimit = true);
     /// @brief Setup a database storage instance to be used for searching.
     /// @param dbStorage The unique ptr to a dbStorage instance,
     ///     can be nullptr which means disable all usage of database.
@@ -210,7 +213,8 @@ public:
     void startThinking(const Board          &board,
                        const SearchOptions  &options,
                        bool                  inPonder = false,
-                       std::function<void()> onStop   = nullptr);
+                       std::function<void()> onStop   = nullptr,
+                       std::optional<Time> playOrigin = std::nullopt);
     /// Replace the main worker board for an idle diagnostic, discarding the search checkpoint.
     Board &prepareTraceBoard(const Board &position, const SearchOptions &options);
     /// Notify all threads to stop thinking immediately.

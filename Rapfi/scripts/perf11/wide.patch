@@ -1,0 +1,56 @@
+--- a/eval/mix9svqnnue.cpp
++++ b/eval/mix9svqnnue.cpp
+@@ -1086,4 +1086,47 @@
+         for (int b = 0; b < ConvSumBatches; ++b)
+             acc[b] = I32LS::load(oldGroup.data() + b * ValueBatch::RegWidth);
++#ifdef USE_AVX512
++        static_assert(ConvB::NumBatch == 1 && ConvSumBatches == 2);
++        auto update = [&](int i, int o, int oldRow) {
++            outer[o] = uint16_t(firstRow + i);
++            auto oldF = I16LS::load(mapConvPtr[oldRow].data());
++            auto newF = I16Op::add(oldF, I16LS::load(deltaPtr[o].data()));
++            I16LS::store(deltaPtr[o].data(), I16Op::setzero());
++            I16LS::store(mapConvPtr[firstRow + i].data(), newF);
++            return I16Op::sub(I16Op::max(newF, I16Op::setzero()),
++                              I16Op::max(oldF, I16Op::setzero()));
++        };
++
++        // Pair the signed deltas for the same channel. Each word is multiplied
++        // by one in int32 before adding, so e.g. two -32500 deltas are exact.
++        const auto ones = I16Op::set1(1);
++        auto lo = I32Op::setzero(), hi = I32Op::setzero();
++        int i = start;
++        for (; i + 1 < end; i += 2) {
++            const int a = plan.outputs[i], b = plan.outputs[i + 1];
++            const int rowA = outer[a], rowB = outer[b];
++            const auto da = update(i, a, rowA), db = update(i + 1, b, rowB);
++            const auto low = _mm512_unpacklo_epi16(da, db);
++            const auto high = _mm512_unpackhi_epi16(da, db);
++    #ifdef USE_VNNI
++            lo = _mm512_dpwssd_epi32(lo, low, ones);
++            hi = _mm512_dpwssd_epi32(hi, high, ones);
++    #else
++            lo = I32Op::add(lo, I16Op::dot2(low, ones));
++            hi = I32Op::add(hi, I16Op::dot2(high, ones));
++    #endif
++        }
++        // Unpack works within 128-bit lanes. Restore channel order once per group.
++        acc[0] = I32Op::add(acc[0], _mm512_permutex2var_epi64(
++            lo, _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11), hi));
++        acc[1] = I32Op::add(acc[1], _mm512_permutex2var_epi64(
++            lo, _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15), hi));
++        if (i < end) {
++            const int o = plan.outputs[i];
++            auto [l, h] = Convert<int16_t, int32_t>::convert(update(i, o, outer[o]));
++            acc[0] = I32Op::add(acc[0], l);
++            acc[1] = I32Op::add(acc[1], h);
++        }
++#else
+         for (int i = start; i < end; ++i) {
+             const int o      = plan.outputs[i];
+@@ -1104,4 +1147,5 @@
+             }
+         }
++#endif
+         for (int b = 0; b < ConvSumBatches; ++b)
+             I32LS::store(newGroup.data() + b * ValueBatch::RegWidth, acc[b]);

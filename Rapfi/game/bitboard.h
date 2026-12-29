@@ -48,6 +48,13 @@ struct Bitboard
     void clear(Pos pos) { words[pos >> 6] &= ~(uint64_t(1) << (pos & 63)); }
     bool test(Pos pos) const { return (words[pos >> 6] >> (pos & 63)) & 1; }
 
+    /// Column x of playable row y maps to bit x. Drop padding and the adjacent row.
+    uint32_t row(int y) const
+    {
+        const Pos first(0, y);
+        return uint32_t(words[first >> 6] >> (first & 63)) & ((1u << MAX_BOARD_SIZE) - 1);
+    }
+
     /// Number of set bits (population count). For debug consistency assertions only.
     int count() const
     {

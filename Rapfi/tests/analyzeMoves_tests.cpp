@@ -42,7 +42,7 @@ namespace Command::GomocupProtocol {
 extern std::unique_ptr<Board>  board;
 extern Search::SearchOptions   options;
 void                           analyzeMoves();
-void                           turn();
+void                           turn(std::istream &in, Time received);
 }  // namespace Command::GomocupProtocol
 
 namespace GP = Command::GomocupProtocol;
@@ -208,7 +208,7 @@ void analyzeMoves_leavesNoStaleWhitelistForNextTurn()
         ScopedCoutCapture cap;
         {
             ScopedCin cin("10,10\n");
-            GP::turn();
+            GP::turn(std::cin, now());
         }
         Search::Engine.waitForIdle();
     }
@@ -244,6 +244,31 @@ void analyzeMoves_threeMoves_reportsSanePerMoveValues()
         assert(rm[i - 1].value >= rm[i].value);
 }
 
+void analyzeMoves_realFoul_rejectsIt()
+{
+    // The only possible block at (0,0) makes a double four.
+    resetProtocolState(RENJU,
+                       {{0, 1},
+                        {1, 0},
+                        {0, 2},
+                        {2, 0},
+                        {0, 3},
+                        {3, 0},
+                        {1, 1},
+                        {4, 0},
+                        {2, 2},
+                        {12, 12},
+                        {3, 3},
+                        {13, 1},
+                        {5, 0},
+                        {9, 13}});
+
+    runAnalyzeMoves("0,0 6,0 DONE");
+
+    assert(GP::board->checkForbiddenPoint({0, 0}));
+    assert(GP::options.rootMovesWhitelist == std::vector<Pos> {Pos(6, 0)});
+}
+
 }  // namespace
 
 void runAnalyzeMovesTests()
@@ -258,4 +283,5 @@ void runAnalyzeMovesTests()
     RUN_TEST(analyzeMoves_forcesBalanceModeNone);
     RUN_TEST(analyzeMoves_leavesNoStaleWhitelistForNextTurn);
     RUN_TEST(analyzeMoves_threeMoves_reportsSanePerMoveValues);
+    RUN_TEST(analyzeMoves_realFoul_rejectsIt);
 }

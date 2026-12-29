@@ -32,12 +32,19 @@
 
 int checkOpenings(bool game);
 void runGenerateRootMovesTests();
+void runFourThreeTests();
+void runWinCheckTests();
+void runValueTests();
 void runAnalyzeMovesTests();
 void runSimdLinearTests();
 void runVcnTests();
 void runMoveSortTests();
+void runPolicyCacheTests();
+void runCompactCandidatesTests();
 void runRazorTests();
+void runNullMoveTests();
 void runBestThreadTests();
+void runWinningPvTests();
 void runMctsMemoryTests();
 void runMctsVisitsTests();
 void runMctsBoundTests();
@@ -46,7 +53,11 @@ void runMctsVcnTests();
 void runMctsNodeTableTests();
 void runMctsReclaimTests();
 void runGomocupTests();
+void runGameClockTests();
+void runHashTableTests();
 void runABHotpathTests();
+void runABHistoryTests();
+void runABTuningTests();
 void runBoardMoveMctsPathTests();
 void runMemAlignmentTests();
 void runMix9svqVqTests();
@@ -75,18 +86,29 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    if (argc == 2 && std::string(argv[1]) == "--cache-bench") {
+        Command::gomocupLoop();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--check-openings")
         return checkOpenings(false);
     if (argc == 2 && std::string(argv[1]) == "--check-games")
         return checkOpenings(true);
 
     runGenerateRootMovesTests();
+    runFourThreeTests();
+    runWinCheckTests();
+    runValueTests();
     runAnalyzeMovesTests();
     runSimdLinearTests();
     runVcnTests();
     runMoveSortTests();
+    runPolicyCacheTests();
+    runCompactCandidatesTests();
     runRazorTests();
+    runNullMoveTests();
     runBestThreadTests();
+    runWinningPvTests();
     runMctsMemoryTests();
     runMctsVisitsTests();
     runMctsBoundTests();
@@ -95,7 +117,11 @@ int main(int argc, char *argv[])
     runMctsNodeTableTests();
     runMctsReclaimTests();
     runGomocupTests();
+    runGameClockTests();
+    runHashTableTests();
     runABHotpathTests();
+    runABHistoryTests();
+    runABTuningTests();
     runBoardMoveMctsPathTests();
     runMemAlignmentTests();
     runMix9svqVqTests();

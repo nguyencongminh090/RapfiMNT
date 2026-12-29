@@ -1,0 +1,71 @@
+--- a/command/benchmark.cpp
++++ b/command/benchmark.cpp
+@@ -27,6 +27,11 @@
+ #include "../search/searchthread.h"
+ #include "argutils.h"
+ #include "command.h"
++#ifdef PERF10_WORK
++#include "../work.h"
++#else
++#include "../window.h"
++#endif
+
+ #include <iostream>
+ #include <memory>
+@@ -150,6 +155,14 @@
+     size_t searchNodes          = 0;
+
+     Hash::XXHasher hasher(TTSizeMB);
++    int positionId = 0;
++#ifndef PERF10_WORK
++    int workerTid;
++    Search::Engine.main()->runTask([&](auto &) { workerTid = gettid(); });
++    Search::Engine.waitForIdle();
++    const bool cache = std::getenv("PERF10_CACHE") != nullptr;
++    Perf10::Group worker(workerTid, cache), caller(gettid(), cache);
++#endif
+
+     for (const auto &benchEntry : benchSet) {
+         board = std::make_unique<Board>(benchEntry.boardSize, CandRange);
+@@ -164,15 +177,41 @@
+         options.maxDepth = benchEntry.searchDepth;
+         Search::Engine.clear(true);
+
++#ifdef PERF10_WORK
++        Perf10::beginPosition();
++#else
++        const auto empty = caller.read();
++        const auto a = caller.read();
++        const auto w = worker.read();
++        const auto begin = Perf10::timestamp();
++#endif
+         Time startTime = now();
+         Search::Engine.startThinking(*board, options, true);
+         Search::Engine.waitForIdle();
+         Time endTime = now();
++#ifndef PERF10_WORK
++        const auto end = Perf10::timestamp();
++        const auto x = Perf10::delta(w, worker.read());
++        const auto y = Perf10::delta(a, caller.read());
++#endif
+
+         duration += endTime - startTime;
+
+         size_t nodes = Search::Engine.nodesSearched();
+         searchNodes += nodes;
++        const auto &root = Search::Engine.main()->rootMoves[0];
++        std::cout << "P10 " << ++positionId << ' ' << int(benchEntry.rule) << ' '
++                  << benchEntry.boardSize << ' ' << options.maxDepth << ' ' << nodes << ' '
++                  << int(root.value) << ' ' << root.pv[0].x() << ' ' << root.pv[0].y();
++#ifdef PERF10_WORK
++        Perf10::finishPosition(std::cout);
++#else
++        std::cout << (cache ? " cache " : " core ") << workerTid << ' ' << begin << ' ' << end
++                  << ' ' << x.cycles << ' ' << x.second << ' ' << x.third << ' ' << x.fourth
++                  << ' ' << y.cycles << ' ' << y.second << ' ' << y.third << ' ' << y.fourth
++                  << ' ' << Perf10::delta(empty, a).cycles;
++#endif
++        std::cout << std::endl;
+
+         // Hash from nodes searched
+         hasher << nodes;

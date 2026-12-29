@@ -1,6 +1,7 @@
 /*
  *  Rapfi, a Gomoku/Renju playing engine supporting piskvork protocol.
  *  Copyright (C) 2022  Rapfi developers
+ *  Modified 2026-12-28 for SEARCH-24 (full-range score arithmetic).
  *
  *  This program is free software: you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
@@ -125,7 +126,7 @@ enum Pattern4 : uint8_t {
 /// Search result value, encoding both normal evaluations and mate distances in one integer.
 /// Positive = side to move is winning. Magnitudes near `VALUE_MATE` represent mate distance
 /// from the root; see `mate_in` / `mated_in` and the TT-storage conversion helpers below.
-enum Value {
+enum Value : int {
     VALUE_ZERO     = 0,
     VALUE_DRAW     = 0,
     VALUE_MATE     = 30000,

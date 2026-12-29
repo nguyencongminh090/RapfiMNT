@@ -31,8 +31,18 @@ namespace Search {
 struct TTEntry;   // forward declaration of TTEntry
 struct TTBucket;  // forward declaration of TTBucket
 
+struct TTData
+{
+    Value value, eval;
+    bool  isPv;
+    Bound bound;
+    Pos   move;
+    int   depth;
+};
+
 /// HashTable class is the shared transposition table implementation
-/// with a five-tier bucket system replacement strategies.
+/// with five entries per bucket. Searches can probe, store and sample concurrently.
+/// The controller serializes resize, clear and load with new search starts.
 class HashTable
 {
 public:
@@ -48,7 +58,8 @@ public:
     /// performed in parallel with number of threads equals to `Engine.size()`.
     void clear();
     /// Probe the transposition table for a hash key.
-    /// @return True if found a matched entry or a not used entry.
+    /// @return True only for an occupied entry with a matching tag. A miss leaves outputs
+    /// unchanged.
     bool probe(HashKey hashKey,
                Value  &ttValue,
                Value  &ttEval,
@@ -57,6 +68,8 @@ public:
                Pos    &ttMove,
                int    &ttDepth,
                int     ply);
+    /// Read the same payload as probe without refreshing the entry's generation.
+    std::optional<TTData> peek(HashKey hashKey, int ply) const;
     /// Store a new entry in the transposition table.
     void store(HashKey hashKey,
                Value   value,
@@ -69,11 +82,10 @@ public:
     /// Prefetch the cacheline at the address of a hash key.
     void prefetch(HashKey key) const;
     /// Increase the current generation (aging all entries in the table).
-    void incGeneration() { generation += 1; }
+    void incGeneration() { generation.fetch_add(1, std::memory_order_relaxed); }
     /// Dump the transposition table to an ostream.
     void dump(std::ostream &out) const;
-    /// Load the transposition table from the stream, previous TT will be
-    /// released. Incorrect data stream will cause loading to fail.
+    /// Replace the table only after the complete hash dump has been validated.
     /// @return Whether loading succeeded.
     bool load(std::istream &in);
     /// Estimate the occupation ratio of the tt table during a search.
@@ -83,9 +95,11 @@ public:
     size_t hashSizeKB() const;
 
 private:
-    TTBucket *table;
-    size_t    numBuckets;
-    uint8_t   generation;
+    TTBucket            *table;
+    size_t               numBuckets;
+    std::atomic<uint8_t> generation {0};
+
+    void reset(size_t numThreads);
 
     /// Get address of the first entry for a hash key.
     TTEntry *firstEntry(HashKey key) const;

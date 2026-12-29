@@ -43,8 +43,8 @@
 namespace Command::GomocupProtocol {
 extern std::unique_ptr<Board> board;
 extern Search::SearchOptions  options;
-void                          getOption();
-void                          searchVCN();
+void                          getOption(std::istream &in);
+void                          searchVCN(std::istream &in);
 }  // namespace Command::GomocupProtocol
 
 namespace GP = Command::GomocupProtocol;
@@ -238,7 +238,7 @@ Value runVcn(int level)
     ScopedCoutCapture cap;
     {
         ScopedCin cin(std::to_string(level));
-        GP::searchVCN();
+        GP::searchVCN(std::cin);
     }
     Search::Engine.waitForIdle();
     return Search::Engine.main()->rootMoves[0].value;
@@ -248,7 +248,7 @@ void runInfo(const std::string &text)
 {
     ScopedCoutCapture cap;
     ScopedCin         cin(text);
-    GP::getOption();
+    GP::getOption(std::cin);
 }
 
 // Run INFO <text> and return what it printed.
@@ -257,7 +257,7 @@ std::string runInfoCaptured(const std::string &text)
     ScopedCoutCapture cap;
     {
         ScopedCin cin(text);
-        GP::getOption();
+        GP::getOption(std::cin);
     }
     return cap.str();
 }
@@ -877,7 +877,7 @@ void yxvcn_vc5Level_errorsAndDoesNotSearch()
     {
         ScopedCoutCapture cap;
         ScopedCin         cin("5");
-        GP::searchVCN();
+        GP::searchVCN(std::cin);
         out = cap.str();
     }
     assert(out.find("ERROR") != std::string::npos);
@@ -913,7 +913,7 @@ void yxvcn_levelOutOfRange_errorsAndDoesNotSearch()
     {
         ScopedCoutCapture cap;
         ScopedCin         cin("9");
-        GP::searchVCN();
+        GP::searchVCN(std::cin);
         out = cap.str();
     }
 
