@@ -65,13 +65,28 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     for key in ("match", "engine", "config", "out"):
         ap.add_argument(key, type=Path)
+    ap.add_argument(
+        "--development", action="store_true", help="only the three SEARCH-29 checks"
+    )
     ap.add_argument("--observe", action="store_true")
     ap.add_argument("--threads", type=int, default=1)
     args = ap.parse_args()
     if args.observe and args.threads != 1:
         ap.error("the observer requires exactly one thread")
     args.out.mkdir()
-    for name, moves in roots(args.match):
+    positions = roots(args.match)
+    if args.development:
+        positions = (
+            (
+                name,
+                [
+                    [ord(x) - ord("a"), int(y) - 1]
+                    for x, y in re.findall(r"([a-o])(\d+)", name)
+                ],
+            )
+            for name in ("b3k10g2", "o8o7a8", "o8a8o7")
+        )
+    for name, moves in positions:
         if args.observe:
             os.environ["SEARCH26_TRACE"] = str((args.out / (name + ".trace")).resolve())
         row = replay(args.engine, args.config, moves, args.threads)

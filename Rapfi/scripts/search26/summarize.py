@@ -14,12 +14,12 @@ def contains(p, s, radius):
     return d <= radius or d == radius + 1 and (not dx or not dy or dx == dy)
 
 
-def summarize(folder, radius, active=False, limit=225):
+def summarize(folder, radius, active=False, limit=225, upper_band=False):
     around = {s: {p for p in cells if contains(p, s, radius)} for s in cells}
     counts = Counter()
     times = []
     for path in sorted(folder.glob("*.trace")):
-        for line in path.open():
+        for line in path.read_text().splitlines():
             (
                 ply,
                 depth,
@@ -33,17 +33,16 @@ def summarize(folder, radius, active=False, limit=225):
                 history,
                 scores,
                 results,
-            ) = line.rstrip("\n").split(" ")
+            ) = line.split(" ")
+            assert 0 < float(depth) <= (3 if upper_band else 2)
+            if upper_band and float(depth) <= 2:
+                continue
             stones = list(map(int, history[:-1].split(",")))
             if len(stones) > limit:
                 continue
             allowed = set.union(*(around[p] for p in stones)).difference(stones)
             assert len(allowed) == int(wide if radius == 3 else narrow)
-            assert (
-                int(full) == 225 - len(stones)
-                and 0 < float(depth) <= 2
-                and int(ply) > 0
-            )
+            assert int(full) == 225 - len(stones) and int(ply) > 0
             tt = int(tt)
             counts["nodes"] += 1
             if tt in cells and tt not in allowed:
@@ -103,7 +102,15 @@ def summarize(folder, radius, active=False, limit=225):
                 counts["miss_sole"] += escapes[0] not in usable
             if not escapes:
                 counts["losing"] += 1
-    print(radius, dict(sorted(counts.items())), "median ns", median(times))
+    if not counts["nodes"]:
+        raise ValueError("no eligible nodes in requested depth band")
+    print(
+        radius,
+        dict(sorted(counts.items())),
+        "median ns",
+        median(times) if times else None,
+    )
+    return counts
 
 
 if __name__ == "__main__":
@@ -111,6 +118,9 @@ if __name__ == "__main__":
     ap.add_argument("folder", type=Path)
     ap.add_argument(
         "--active", action="store_true", help="verify actual filtered lists"
+    )
+    ap.add_argument(
+        "--upper-band", action="store_true", help="audit only (2, 3] in SEARCH-29"
     )
     ap.add_argument("--limit", type=int, default=225, help="maximum number of stones")
     ap.add_argument(
@@ -129,7 +139,9 @@ if __name__ == "__main__":
                     a, b = full.split(" "), filtered.split(" ")
                     assert a[:6] == b[:6] and a[9] == b[9] and a[11] == b[11], name
                     assert set(b[10].split(",")) <= set(a[10].split(",")), name
-    if args.active:
+    if args.upper_band:
+        summarize(args.folder, 3, args.active, min(80, args.limit), upper_band=True)
+    elif args.active:
         summarize(args.folder, 3, True, 80)
     else:
         for r in (3, 2):

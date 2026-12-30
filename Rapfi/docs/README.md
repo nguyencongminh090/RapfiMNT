@@ -5,6 +5,7 @@ the hard rules; this folder holds the detail.
 
 | Path | Contents |
 |---|---|
+| [SEARCH-27 archive](instruction/SEARCH-27-policy-lmr.md) | Run the G5 regression or reproduce the policy reduction trials. |
 | `process/change-process.md` | Risk classes A/B/C, derived-state audit, definition of done. |
 | `process/measurement.md` | Which check covers which code, benchmark and self-play rules, engine and harness traps. |
 | `process/unit-tests.md` | Unit test conventions (AAA, naming, partitions, isolation, FIRST). |

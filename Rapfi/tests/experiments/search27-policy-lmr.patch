@@ -1,0 +1,688 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9da3229..4027778 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -826,6 +826,10 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
+             COMMAND "${CMAKE_COMMAND}" -E env
+                 "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts/search26"
+                 "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_search29.py")
++        add_test(NAME search27_trace
++            COMMAND "${CMAKE_COMMAND}" -E env
++                "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
++                "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_search27.py")
+         add_test(NAME search25_replay
+             COMMAND "${CMAKE_COMMAND}" -E env
+                 "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"
+diff --git a/config.cpp b/config.cpp
+index 6dd22c8..68b48e5 100644
+--- a/config.cpp
++++ b/config.cpp
+@@ -232,8 +232,10 @@ bool Config::loadConfig(std::istream          &configStream,
+ 
+     PendingConfig pending;
+     // Each config must opt in explicitly, including after a network change.
+-    pending.search.budgetedPolicyCache = false;
+-    pending.search.compactCandidates   = false;
++    pending.search.budgetedPolicyCache     = false;
++    pending.search.compactCandidates       = false;
++    pending.search.policyCapSlope          = 0;
++    pending.search.policyInteractionWeight = 0;
+ 
+     try {
+         auto c = cpptoml::parser(configStream).parse();
+@@ -455,6 +457,18 @@ void Config::readSearch(const cpptoml::table &t, PendingConfig &pending)
+     auto &timeCfg = pending.time;
+ 
+     // Parameters for alpha-beta search
++    for (auto [key, dest] :
++         {std::pair {"policy_cap_slope", &cfg.policyCapSlope},
++          std::pair {"policy_interaction_weight", &cfg.policyInteractionWeight}}) {
++        if (!t.contains(key))
++            continue;
++        auto value = t.get_as<double>(key);
++        if (!value || !std::isfinite(*value) || *value < 0 || *value > 1)
++            throw std::runtime_error(std::string("[search] ") + key + " must be in [0,1]");
++        *dest = float(*value);
++    }
++    if (cfg.policyCapSlope && cfg.policyInteractionWeight)
++        throw std::runtime_error("[search] choose only one policy reduction trial");
+     if (t.contains("compact_candidates")) {
+         auto compact = t.get_as<bool>("compact_candidates");
+         if (!compact)
+diff --git a/scripts/release_config.toml b/scripts/release_config.toml
+index 94b4411..f9ea86f 100644
+--- a/scripts/release_config.toml
++++ b/scripts/release_config.toml
+@@ -61,6 +61,10 @@ weight_file_white = "mix9svqrenju_bs15_white.bin.lz4"
+ 
+ [search]
+ default_searcher = "alphabeta"
++# SEARCH-27: Standard 15x15 Mix9SVQ. Use at most one nonzero value (0.0 to 1.0).
++# Value guide: Rapfi/docs/instruction/SEARCH-27-policy-lmr.md
++policy_cap_slope = 0.0          # Dynamic cap, trial A used 0.10
++policy_interaction_weight = 0.0 # Score interaction, trial B used 0.05
+ # Whether to enable aspiration window
+ aspiration_window = true
+ 
+diff --git a/scripts/search27.py b/scripts/search27.py
+new file mode 100644
+index 0000000..bc345c0
+--- /dev/null
++++ b/scripts/search27.py
+@@ -0,0 +1,81 @@
++"""SEARCH-27. Replay SEARCH-26 roots and summarize one-thread SEARCH27_TRACE builds."""
++
++import argparse
++import json
++import math
++import os
++from collections import defaultdict
++from pathlib import Path
++
++from search26 import fives, replay, roots
++
++
++def summarize(directory):
++    """Count legacy cap hits, reduction changes, realized depth changes and re-searches."""
++    groups = defaultdict(lambda: [0] * 6)
++    for path in sorted(directory.glob("*.trace")):
++        for line in path.read_text().splitlines():
++            (
++                rule,
++                pv,
++                depth,
++                rank,
++                score,
++                _base,
++                raw,
++                _cap,
++                _rest,
++                delta,
++                original,
++                child,
++                again,
++                _key,
++                _move,
++            ) = line.split()
++            depth, rank, score = float(depth), int(rank), int(score)
++            raw, delta, original, child = map(float, (raw, delta, original, child))
++            if not (
++                rule == "1"
++                and depth >= 2
++                and rank >= 2
++                and min(original, child) >= 1
++                and pv in ("0", "1")
++                and again in ("0", "1")
++                and math.isclose(raw, 2.64 - 1.76 * score / 320, abs_tol=1e-6)
++            ):
++                raise ValueError(f"unexpected Standard default trace in {path}: {line}")
++            d = "depth<4" if depth < 4 else "depth4-<8" if depth < 8 else "depth8+"
++            n = f"rank={rank}" if rank < 4 else "rank4+"
++            # Freeze bin edges on the original baseline, including ties.
++            q = 1 + sum(score > boundary for boundary in (204, 257, 306))
++            for group in ("all", f"pv={pv}", f"{d} {n}", f"Q{q}", f"{d} {n} Q{q}"):
++                counts = groups[group]
++                counts[0] += 1
++                counts[1] += raw >= 3.06999993
++                counts[2] += delta != 0
++                counts[3] += child < original
++                counts[4] += child > original
++                counts[5] += int(again)
++    if not groups:
++        raise ValueError("no eligible decisions, check the build, evaluator and config")
++    return groups
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    for key in ("match", "engine", "config", "out"):
++        parser.add_argument(key, type=Path)
++    args = parser.parse_args()
++    args.out.mkdir()
++    for name, moves in roots(args.match):
++        os.environ["SEARCH27_TRACE"] = str((args.out / (name + ".trace")).resolve())
++        row = replay(args.engine, args.config, moves, 1)
++        print(json.dumps(dict(name=name, **row)), flush=True)
++        stones = {tuple(move): i % 2 for i, move in enumerate(moves)}
++        side = len(moves) % 2
++        blocks = fives(stones, 1 - side, True)
++        if len(blocks) == 1 and not fives(stones, side, True):
++            assert tuple(row["reply"]) in blocks, name
++    (args.out / "groups.json").write_text(
++        json.dumps(summarize(args.out), indent=2, sort_keys=True) + "\n"
++    )
+diff --git a/search/ab/parameter.h b/search/ab/parameter.h
+index 90c70bc..82d96a7 100644
+--- a/search/ab/parameter.h
++++ b/search/ab/parameter.h
+@@ -24,6 +24,7 @@
+     #include "../searchconfig.h"
+ #endif
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
+ 
+@@ -304,12 +305,33 @@ constexpr Depth complexityReduction(bool trivialMove, bool importantMove, bool d
+     return (trivialMove ? (distract ? CR1 : CR2) : !importantMove ? CR3 : CR4)[R];
+ }
+ 
++inline constexpr Depth PolicyReductionMax[RULE_NB] = {5.18f, 3.07f, 4.90f};
++
++inline float policyGrowth(Depth depth, int rank)
++{
++    return std::log(std::max(1.0f, depth)) * std::log(float(std::max(1, rank)));
++}
++
++inline Depth policyCap(Depth depth, int rank, float slope)
++{
++    return PolicyReductionMax[STANDARD] + std::min(.5f, slope * policyGrowth(depth, rank));
++}
++
++inline constexpr float PolicyCenter = .8f;
++inline constexpr float PolicyWidth  = .32f;
++inline constexpr Depth PolicyLimit  = .25f;
++
++inline Depth policyInteraction(float score, Depth depth, int rank, float weight)
++{
++    float q = std::clamp((PolicyCenter - score) / PolicyWidth, -1.f, 1.f);
++    return std::clamp(weight * policyGrowth(depth, rank) * q, -PolicyLimit, PolicyLimit);
++}
++
+ /// Policy depth reduction from the final MovePicker score (including history), scaled
+ /// by 0.1 / PolicyBuffer::ScoreScale. This input is a score, not a softmax probability.
+ template <Rule R>
+-constexpr Depth policyReduction(float scaledMoveScore)
++constexpr Depth policyRaw(float scaledMoveScore)
+ {
+-    constexpr Depth PolicyReductionMax[RULE_NB] = {5.18f, 3.07f, 4.90f};
+ #ifdef AB_TUNING
+     const Depth scale = SearchCfg.abTuning[R].policyReductionScale;
+     const Depth bias  = SearchCfg.abTuning[R].policyReductionBias;
+@@ -318,8 +340,20 @@ constexpr Depth policyReduction(float scaledMoveScore)
+     constexpr Depth bias  = PolicyReductionBias[R];
+ #endif
+ 
+-    Depth r = bias - scale * scaledMoveScore;
+-    return std::min(std::max(r, 0.0f), PolicyReductionMax[R]);
++    return bias - scale * scaledMoveScore;
++}
++
++template <Rule R>
++constexpr Depth policyReduction(float scaledMoveScore)
++{
++    return std::clamp(policyRaw<R>(scaledMoveScore), 0.0f, PolicyReductionMax[R]);
++}
++
++template <Rule R>
++constexpr Depth
++policyReduction(float scaledMoveScore, Depth delta, Depth cap = PolicyReductionMax[R])
++{
++    return std::clamp(policyRaw<R>(scaledMoveScore) + delta, 0.0f, cap);
+ }
+ 
+ /// Policy pruning score at given depth. Moves lower than this are pruned at low depth.
+diff --git a/search/ab/search.cpp b/search/ab/search.cpp
+index 9b94273..e6fa669 100644
+--- a/search/ab/search.cpp
++++ b/search/ab/search.cpp
+@@ -45,7 +45,7 @@
+ #include <array>
+ #include <cassert>
+ #include <cmath>
+-#ifdef RAPFI_TESTS
++#if defined(RAPFI_TESTS) || defined(SEARCH27_TRACE)
+     #include <cstdio>
+     #include <cstdlib>
+ #endif
+@@ -677,6 +677,12 @@ void ABSearcher::search(SearchThread &th)
+     // Avoid reading TT size or worker count while a ponder can be draining.
+     const bool  ponder = ctx.inPonder;
+     const auto *net    = th.evaluator.get();
++    bool        trial  = SearchCfg.policyCapSlope || SearchCfg.policyInteractionWeight;
++#ifdef SEARCH27_TRACE
++    trial = true;  // Observe the same eligible subset with both coefficients zero.
++#endif
++    sd.policyTrial = trial && !training && net && !SearchCfg.compactCandidates
++                     && compactSearch(options, *th.board, typeid(*net), ponder, bool(th.dbClient));
+     sd.compactSearch =
+         SearchCfg.compactCandidates && !training && net
+         && compactSearch(options, *th.board, typeid(*net), ponder, bool(th.dbClient));
+@@ -1420,6 +1426,18 @@ MoveTraits classifyMove(SearchStack *ss, Pos move, Color self, Color oppo)
+     return mt;
+ }
+ 
++#ifdef SEARCH27_TRACE
++// Share one buffered stream across PV and NonPV template instantiations.
++static FILE *policyTraceFile()
++{
++    static FILE *out = []() -> FILE * {
++        const char *path = std::getenv("SEARCH27_TRACE");
++        return path ? std::fopen(path, "a") : nullptr;
++    }();
++    return out;
++}
++#endif
++
+ /// Step 15 of search<Rule,NT>: compute the LMR reduction for the current move.
+ /// Also updates ss->statScore. Called after the move has been made on board, so
+ /// the node's move/self/oppo must be passed in rather than derived from board.
+@@ -1439,7 +1457,8 @@ Depth computeLmrReduction(Board            &board,
+                           bool              cutNode,
+                           bool              oppo4,
+                           float             complexity,
+-                          const MoveTraits &mt)
++                          const MoveTraits &mt,
++                          bool              policyTrial)
+ {
+     constexpr bool PvNode   = NT == PV || NT == Root;
+     constexpr bool RootNode = NT == Root;
+@@ -1456,9 +1475,19 @@ Depth computeLmrReduction(Board            &board,
+                                       searchData->rootDelta);
+ 
+     // Policy based reduction (~59 elo)
+-    if (mp.hasPolicyScore())
+-        r += policyReduction<Rule>(mp.curMoveScore()
+-                                   * (0.1f / Evaluation::PolicyBuffer::ScoreScale));
++    if (mp.hasPolicyScore()) {
++        const float score = mp.curMoveScore() * (0.1f / Evaluation::PolicyBuffer::ScoreScale);
++        if (Rule == STANDARD && !RootNode && policyTrial && SearchCfg.policyCapSlope)
++            r += policyReduction<Rule>(score,
++                                       0,
++                                       policyCap(depth, moveCount, SearchCfg.policyCapSlope));
++        else if (Rule == STANDARD && !RootNode && policyTrial && SearchCfg.policyInteractionWeight)
++            r += policyReduction<Rule>(
++                score,
++                policyInteraction(score, depth, moveCount, SearchCfg.policyInteractionWeight));
++        else
++            r += policyReduction<Rule>(score);
++    }
+ 
+     // Dynamic reduction based on complexity (~2 elo)
+     r += complexity * complexityReduction<Rule>(mt.trivial, mt.important, mt.distract);
+@@ -2088,6 +2117,8 @@ moves_loop:
+             // Exclude ttMove from the reduced depth search to see the value of second best move
+             // Keep the entire verification subtree on the original candidate set.
+             const bool compact        = searchData->compactSearch;
++            const bool trial          = searchData->policyTrial;
++            searchData->policyTrial   = false;
+             searchData->compactSearch = false;
+             ss->skipMove = move;
+             value        = search<Rule, NonPV>(board,
+@@ -2098,6 +2129,7 @@ moves_loop:
+                                         cutNode);
+             ss->skipMove = Pos::NONE;
+             searchData->compactSearch = compact;
++            searchData->policyTrial   = trial;
+ 
+             // Every non-ttMove alternative was blocked by database records: the
+             // exclusion search produced no real score, so treat the ttMove as
+@@ -2158,6 +2190,10 @@ moves_loop:
+         if (applyLmr && complexity < 0.0f)
+             complexity = positionComplexity(board, self, oppo);
+ 
++        const bool policyTrial = Rule == STANDARD && !RootNode && searchData->policyTrial
++                                 && applyLmr && mp.hasPolicyScore() && move != ttMove && !skipMove
++                                 && !oppo4 && !board.p4Count(oppo, C_BLOCK4_FLEX3);
++
+         // Step 14. Make the move
+         // Prefetch the child's TT line before the board update, so the memory access
+         // overlaps the whole pattern walk instead of starting after it.
+@@ -2184,7 +2220,8 @@ moves_loop:
+                                                     cutNode,
+                                                     oppo4,
+                                                     complexity,
+-                                                    mt);
++                                                    mt,
++                                                    policyTrial);
+ 
+             // Allow LMR to do deeper search in some circumstances
+             // Clamp the LMR depth to newDepth (no depth less than one)
+@@ -2194,6 +2231,30 @@ moves_loop:
+             recordPolicyTraceSearch(currentPolicyTrace, d);
+ #endif
+ 
++#ifdef SEARCH27_TRACE
++            Depth oldDepth   = newDepth;
++            bool  researched = false;
++            auto  savedStat  = ss->statScore;
++            Depth legacy     = policyTrial ? computeLmrReduction<Rule, NT>(board,
++                                                                       ss,
++                                                                       mp,
++                                                                       move,
++                                                                       self,
++                                                                       oppo,
++                                                                       depth,
++                                                                       moveCount,
++                                                                       improvement,
++                                                                       alpha,
++                                                                       beta,
++                                                                       bestValue,
++                                                                       cutNode,
++                                                                       oppo4,
++                                                                       complexity,
++                                                                       mt,
++                                                                       false)
++                                           : r;
++            assert(savedStat == ss->statScore);
++#endif
+             value = -search<Rule, NonPV>(board, ss + 1, -(alpha + 1), -alpha, d, true);
+ 
+             if (value > alpha && d < newDepth) {
+@@ -2208,6 +2269,9 @@ moves_loop:
+                 newDepth += ext;
+ 
+                 if (d < newDepth) {
++#ifdef SEARCH27_TRACE
++                    researched = true;
++#endif
+ #ifdef POLICY_TRAINING
+                     recordPolicyTraceSearch(currentPolicyTrace, newDepth);
+ #endif
+@@ -2219,6 +2283,42 @@ moves_loop:
+                                                  !cutNode);
+                 }
+             }
++#ifdef SEARCH27_TRACE
++            if (policyTrial) {
++                FILE *out = policyTraceFile();
++                if (out) {
++                    const float score =
++                        mp.curMoveScore() * (0.1f / Evaluation::PolicyBuffer::ScoreScale);
++                    const Depth base = reduction<Rule, PvNode>(
++                        static_cast<ABSearcher *>(thisThread->engine.searcher())->reductions,
++                        depth,
++                        moveCount,
++                        improvement,
++                        beta - alpha,
++                        searchData->rootDelta);
++                    const Depth raw      = policyRaw<Rule>(score);
++                    const Depth cap      = policyCap(depth, moveCount, SearchCfg.policyCapSlope);
++                    const Depth original = std::max(std::min(oldDepth - legacy, oldDepth + 1), 1.f);
++                    std::fprintf(out,
++                                 "%d %d %.9g %d %d %.9g %.9g %.9g %.9g %.9g %.9g %.9g %d %llu %d\n",
++                                 int(Rule),
++                                 PvNode,
++                                 depth,
++                                 moveCount,
++                                 int(mp.curMoveScore()),
++                                 base,
++                                 raw,
++                                 cap,
++                                 legacy - base - policyReduction<Rule>(score),
++                                 r - legacy,
++                                 original,
++                                 d,
++                                 researched,
++                                 (unsigned long long)childKey,
++                                 int(move));
++                }
++            }
++#endif
+         }
+ 
+         // Step 16. Full depth search when LMR is skipped or fails high
+diff --git a/search/ab/searcher.h b/search/ab/searcher.h
+index 172e751..ff550b4 100644
+--- a/search/ab/searcher.h
++++ b/search/ab/searcher.h
+@@ -77,6 +77,7 @@ struct ABSearchData : SearchData
+     Value            rootDelta;        /// Current window size of the root node
+     Value            rootAlpha;        /// Current alpha value of the root node
+     bool             compactSearch = false;  /// Eligibility shared by this worker's nodes.
++    bool             policyTrial = false;  /// Disabled in singular verification subtrees.
+     bool             gameClock;        /// Ordinary game with a fresh, finite report.
+     bool             onePassBlock;     /// Complete just the first scored iteration.
+     bool             halfPly;          /// Keep the cadence even on an allocation fallback.
+diff --git a/search/searchconfig.h b/search/searchconfig.h
+index 35f1238..f00f5b0 100644
+--- a/search/searchconfig.h
++++ b/search/searchconfig.h
+@@ -57,6 +57,9 @@ struct SearchConfig
+     bool budgetedPolicyCache = false;
+     /// SEARCH-26 experiment, shallow Standard NonPV nodes only.
+     bool compactCandidates = false;
++    // SEARCH-27. Independent Standard policy trials, reset on each load.
++    float policyCapSlope = 0;
++    float policyInteractionWeight = 0;
+     /// Whether to enable aspiration window.
+     bool aspirationWindow = true;
+     /// Credit TT threats and give decisive ordinary cutoffs an extra ply of history.
+diff --git a/tests/ab_tuning_tests.cpp b/tests/ab_tuning_tests.cpp
+index 640d30f..6921f7d 100644
+--- a/tests/ab_tuning_tests.cpp
++++ b/tests/ab_tuning_tests.cpp
+@@ -289,10 +289,129 @@ void readSearch_tuningTableInNormalBuild_rejectsConfig()
+ 
+ #endif
+ 
++using namespace Search::AB;
++
++void readSearch_invalidSlope_rejected()
++{
++    ScopedSearchCfg guard;
++    for (auto value : {"-0.1", "nan", "inf", "1e100", "true", "\"0.2\""})
++        assert(!load(std::string("[search]\npolicy_cap_slope = ") + value + "\n"));
++}
++
++void readSearch_missingSlope_off()
++{
++    ScopedSearchCfg guard;
++    assert(load("[search]\npolicy_cap_slope = 0.1\n") && SearchCfg.policyCapSlope == 0.1f);
++    assert(load("[general]\n") && !SearchCfg.policyCapSlope && !SearchCfg.policyInteractionWeight);
++}
++
++void readSearch_combinedTrials_rejected()
++{
++    ScopedSearchCfg guard;
++    assert(!load("[search]\npolicy_cap_slope = 0.1\npolicy_interaction_weight = 0.1\n"));
++    assert(!load("[search]\npolicy_interaction_weight = -0.1\n"));
++}
++
++void policyGrowth_fractionalPlies_numericReference()
++{
++    for (float d : {1.5f, 2.f, 2.5f, 200.f})
++        for (int n : {1, 2, 3, 225})
++            assert(std::abs(policyGrowth(d, n) - std::log(double(d)) * std::log(double(n))) < 1e-5);
++}
++
++void policyCap_zeroSlope_legacy()
++{
++    assert(policyCap(10, 10, 0) == 3.07f);
++}
++void policyCap_firstMove_noGrowth()
++{
++    assert(policyCap(10, 1, 1) == 3.07f);
++}
++void policyCap_fractionalDepth_monotone()
++{
++    assert(policyCap(2, 3, .1f) < policyCap(2.5f, 3, .1f));
++}
++void policyCap_extremeInputs_finiteBounded()
++{
++    assert(policyCap(1e30f, 100000, 1) == 3.07f + .5f);
++}
++
++void policyInteraction_zeroWeight_identity()
++{
++    assert(policyInteraction(0, 10, 20, 0) == 0);
++}
++void policyInteraction_centerScore_zero()
++{
++    assert(policyInteraction(PolicyCenter, 10, 20, .1f) == 0);
++}
++void policyInteraction_lowAndHighScore_oppositeSigns()
++{
++    float lo = policyInteraction(PolicyCenter - PolicyWidth, 2.5f, 3, .1f);
++    float hi = policyInteraction(PolicyCenter + PolicyWidth, 2.5f, 3, .1f);
++    assert(std::abs(lo - .1 * std::log(2.5) * std::log(3.)) < 1e-6 && std::abs(lo + hi) < 1e-6);
++}
++void policyInteraction_shallowEarlyMove_zero()
++{
++    assert(!policyInteraction(0, 1, 2, .1f) && !policyInteraction(0, 2, 1, .1f));
++}
++void policyInteraction_extremeInputs_bounded()
++{
++    assert(policyInteraction(-1e30f, 200, 225, 1) == PolicyLimit);
++    assert(policyInteraction(1e30f, 200, 225, 1) == -PolicyLimit);
++}
++void policyRaw_negativeScore_unclipped()
++{
++    assert(policyRaw<STANDARD>(-1) == 2.64f + 1.76f);
++}
++void policyReduction_unclipped_identity()
++{
++    assert(policyReduction<STANDARD>(1, 0, 3.5f) == policyReduction<STANDARD>(1));
++}
++void policyReduction_clipped_usesDynamicLimit()
++{
++    float cap = policyCap(2.5f, 3, .1f);
++    assert(policyReduction<STANDARD>(-1, 0, cap) == cap && cap > 3.07f);
++}
++void policyReduction_negative_clampedToZero()
++{
++    assert(policyReduction<STANDARD>(10, .1f, 3.5f) == 0);
++}
++void policyReduction_tunedAndDefault_sameUnits()
++{
++    ScopedSearchCfg guard;
++#ifdef AB_TUNING
++    SearchCfg.abTuning[STANDARD].policyReductionScale = 2;
++    SearchCfg.abTuning[STANDARD].policyReductionBias  = 3;
++    constexpr float expected                          = 2;
++#else
++    constexpr float expected = 2.64f - 1.76f * .5f;
++#endif
++    assert(policyReduction<STANDARD>(.5f, -.125f, 3.07f) == expected - .125f);
++    assert(policyReduction<STANDARD>(-1, -.1f, 3.07f) == 3.07f);
++}
++
+ }  // namespace
+ 
+ void runABTuningTests()
+ {
++    RUN_TEST(readSearch_invalidSlope_rejected);
++    RUN_TEST(readSearch_missingSlope_off);
++    RUN_TEST(readSearch_combinedTrials_rejected);
++    RUN_TEST(policyGrowth_fractionalPlies_numericReference);
++    RUN_TEST(policyCap_zeroSlope_legacy);
++    RUN_TEST(policyCap_firstMove_noGrowth);
++    RUN_TEST(policyCap_fractionalDepth_monotone);
++    RUN_TEST(policyCap_extremeInputs_finiteBounded);
++    RUN_TEST(policyInteraction_zeroWeight_identity);
++    RUN_TEST(policyInteraction_centerScore_zero);
++    RUN_TEST(policyInteraction_lowAndHighScore_oppositeSigns);
++    RUN_TEST(policyInteraction_shallowEarlyMove_zero);
++    RUN_TEST(policyInteraction_extremeInputs_bounded);
++    RUN_TEST(policyRaw_negativeScore_unclipped);
++    RUN_TEST(policyReduction_unclipped_identity);
++    RUN_TEST(policyReduction_clipped_usesDynamicLimit);
++    RUN_TEST(policyReduction_negative_clampedToZero);
++    RUN_TEST(policyReduction_tunedAndDefault_sameUnits);
+     RUN_TEST(policyReduction_defaults_matchesFrozenTables);
+     RUN_TEST(policyPruningScore_defaults_matchesFrozenTables);
+ #ifdef AB_TUNING
+diff --git a/tests/experiments/search27-check.patch b/tests/experiments/search27-check.patch
+new file mode 100644
+index 0000000..45cb05b
+--- /dev/null
++++ b/tests/experiments/search27-check.patch
+@@ -0,0 +1,65 @@
++--- a/search/ab/search.cpp
+++++ b/search/ab/search.cpp
++@@ -1474,6 +1474,8 @@
++                                       beta - alpha,
++                                       searchData->rootDelta);
++ 
+++    // computeLmrReduction_unchangedBase_countedOnce
+++    const Depth baseBeforePolicy = r;
++     // Policy based reduction (~59 elo)
++     if (mp.hasPolicyScore()) {
++         const float score = mp.curMoveScore() * (0.1f / Evaluation::PolicyBuffer::ScoreScale);
++@@ -1489,6 +1491,20 @@
++             r += policyReduction<Rule>(score);
++     }
++ 
+++    // computeLmrReduction_noPolicy_legacy
+++    if (!mp.hasPolicyScore())
+++        assert(r == baseBeforePolicy);
+++    else if (Rule == STANDARD) {
+++        // computeLmrReduction_historyAdjustedScore_used. Default tuning values.
+++        const double score = mp.curMoveScore() / 320.0;
+++        const double g = std::log(double(depth)) * std::log(double(moveCount));
+++        const double q = std::clamp((.8-score)/.32, -1., 1.);
+++        const double correction = policyTrial
+++            ? std::clamp(SearchCfg.policyInteractionWeight*g*q, -.25, .25) : 0;
+++        const double cap = 3.07 + (policyTrial ? std::min(.5, SearchCfg.policyCapSlope*g) : 0);
+++        assert(std::abs(r - baseBeforePolicy - std::clamp(2.64-1.76*score+correction,0.,cap)) < 2e-6);
+++    }
+++
++     // Dynamic reduction based on complexity (~2 elo)
++     r += complexity * complexityReduction<Rule>(mt.trivial, mt.important, mt.distract);
++ 
++@@ -2194,6 +2210,13 @@
++                                  && applyLmr && mp.hasPolicyScore() && move != ttMove && !skipMove
++                                  && !oppo4 && !board.p4Count(oppo, C_BLOCK4_FLEX3);
++ 
+++        // computeLmrReduction_ttOrPass_legacy
+++        if (move == ttMove || move == Pos::PASS || !mp.hasPolicyScore())
+++            assert(!policyTrial);
+++        // search_firstRootMoves_noReduction
+++        if (RootNode && moveCount <= 2)
+++            assert(!applyLmr);
+++
++         // Step 14. Make the move
++         // Prefetch the child's TT line before the board update, so the memory access
++         // overlaps the whole pattern walk instead of starting after it.
++@@ -2257,6 +2280,8 @@
++ #endif
++             value = -search<Rule, NonPV>(board, ss + 1, -(alpha + 1), -alpha, d, true);
++ 
+++            const bool reducedFailHigh = value > alpha && d < newDepth;
+++            const bool exhausted = ss->extraExtension >= LMR_EXTRA_MAX_DEPTH;
++             if (value > alpha && d < newDepth) {
++                 // Extra extension in lmr (~13 elo)
++                 Value lmrBestValue = balanceRoot && options.balanceBias ? bestRawValue : bestValue;
++@@ -2284,6 +2309,9 @@
++                 }
++             }
++ #ifdef SEARCH27_TRACE
+++            // search_reducedFailHigh_researched, search_extensionLimit_preserved
+++            assert(researched == (reducedFailHigh && d < newDepth));
+++            assert(!exhausted || newDepth <= oldDepth + 1);
++             if (policyTrial) {
++                 FILE *out = policyTraceFile();
++                 if (out) {
+diff --git a/tests/test_search27.py b/tests/test_search27.py
+new file mode 100644
+index 0000000..341ccb9
+--- /dev/null
++++ b/tests/test_search27.py
+@@ -0,0 +1,27 @@
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++from search27 import summarize
++
++
++class PolicyTraceTest(unittest.TestCase):
++    def test_summarize_empty_rejected(self):
++        with TemporaryDirectory() as directory, self.assertRaises(ValueError):
++            summarize(Path(directory))
++
++    def test_summarize_clampedAndChanged_countsActualDepth(self):
++        with TemporaryDirectory() as directory:
++            root = Path(directory)
++            (root / "position.trace").write_text(
++                "1 0 2 2 -100 1 3.19 3.17 0 0.1 1 1 0 32 12\n"
++                "1 1 6 4 320 1 0.88 3.07 0 -0.1 3.12 3.22 1 64 13\n"
++            )
++            result = summarize(root)
++        self.assertEqual(result["all"], [2, 1, 2, 0, 1, 1])
++        self.assertEqual(result["depth<4 rank=2"], [1, 1, 1, 0, 0, 0])
++        self.assertEqual(result["depth4-<8 rank4+"], [1, 0, 1, 0, 1, 1])
++
++
++if __name__ == "__main__":
++    unittest.main()

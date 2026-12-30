@@ -1,0 +1,169 @@
+--- a/search/ab/search.cpp
++++ b/search/ab/search.cpp
+@@ -641,9 +641,9 @@
+            && opts.blockMoves.empty();
+ }
+ 
+-bool Search::AB::useCompactCandidates(const Board &board, bool pv, Depth depth, Pos skipMove)
++bool Search::AB::useCompactCandidates(const Board &board, bool pv, Depth depth, Pos skipMove, Depth limit)
+ {
+-    if (pv || depth <= 0 || depth > 2 || skipMove || board.ply() > 80 || board.passMoveCount())
++    if (pv || depth <= 0 || depth > limit || skipMove || board.ply() > 80 || board.passMoveCount())
+         return false;
+     const Color oppo = ~board.sideToMove();
+     return !board.p4Count(oppo, A_FIVE) && !board.p4Count(oppo, B_FLEX4)
+@@ -1924,7 +1924,7 @@
+                       vcnIsAttacker,  // threat-strength ordering for the VCN attacker
+                       searchData->policyCache.entries ? &searchData->policyCache : nullptr,
+                       Rule == STANDARD && !PvNode && searchData->compactSearch
+-                          && useCompactCandidates(board, PvNode, depth, skipMove),
++                          && useCompactCandidates(board, PvNode, depth, skipMove, 3),
+                   });
+ 
+     // Step 11. Loop through all legal moves until no moves remain
+@@ -2980,10 +2980,10 @@
+ }  // namespace
+ 
+ #ifdef RAPFI_TESTS
+-Value Search::AB::searchCompactNode(Board &board)
++Value Search::AB::searchCompactNode(Board &board, Depth depth)
+ {
+     StackArray stack(MAX_PLY, VALUE_ZERO);
+     stack.rootStack()->currentMove = board.getLastMove();
+-    return search<STANDARD, NonPV>(board, stack.rootStack() + 1, VALUE_ZERO, Value(1), 1.5f, false);
++    return search<STANDARD, NonPV>(board, stack.rootStack() + 1, VALUE_ZERO, Value(1), depth, false);
+ }
+ #endif
+--- a/search/ab/searcher.h
++++ b/search/ab/searcher.h
+@@ -45,7 +45,7 @@
+ };
+ 
+ #ifdef RAPFI_TESTS
+-Value searchCompactNode(Board &board);
++Value searchCompactNode(Board &board, Depth depth);
+ #endif
+ 
+ bool compactSearch(const SearchOptions  &opts,
+@@ -53,7 +53,7 @@
+                    const std::type_info &type,
+                    bool                  ponder,
+                    bool                  database);
+-bool useCompactCandidates(const Board &board, bool pv, Depth depth, Pos skipMove);
++bool useCompactCandidates(const Board &board, bool pv, Depth depth, Pos skipMove, Depth limit = 2);
+ 
+ bool useGameClock(const SearchOptions &opts, ClockContext context);
+ 
+--- a/tests/compact_candidates_tests.cpp
++++ b/tests/compact_candidates_tests.cpp
+@@ -453,7 +453,7 @@
+ {
+     Picker  f;
+     HashKey key = f.board().zobristKey();
+-    Value   run(Pos escape, bool compact = true, bool interrupt = false)
++    Value   run(Pos escape, bool compact = true, bool interrupt = false, Depth depth = 1.5f)
+     {
+         TT.clear();
+         f.net->interrupt                                      = interrupt;
+@@ -469,7 +469,7 @@
+                  Pos::NONE,
+                  8,
+                  2);
+-        return searchCompactNode(b);
++        return searchCompactNode(b, depth);
+     }
+     ~Recovery() { TT.clear(); }
+ };
+@@ -515,9 +515,92 @@
+     assert(!after && useCompactCandidates(b, false, 1, Pos::NONE));
+ }
+ 
++void compactCandidates_edgeOverlapAndUndo_sameBits()
++{
++    Fixture f;
++    for (Pos p : {Pos(1, 0), Pos(0, 1), Pos(4, 0)})
++        f.board.move(STANDARD, p);
++    const auto before = compactCandidates<3>(f.board, f.board.candidateIterSet());
++    f.board.move(STANDARD, Pos(0, 4));
++    checkMask(f.board);
++    f.board.undo(STANDARD);
++    const auto after = compactCandidates<3>(f.board, f.board.candidateIterSet());
++    for (int i = 0; i < Bitboard::NumWords; ++i)
++        assert(before.words[i] == after.words[i]);
++    checkMask(f.board);
++}
++
++void useCompactCandidates_depthTwoControl_unchanged()
++{
++    Fixture f;
++    assert(useCompactCandidates(f.board, false, std::nextafter(2.f, 1.f), Pos::NONE));
++    assert(useCompactCandidates(f.board, false, 2, Pos::NONE));
++    assert(!useCompactCandidates(f.board, false, std::nextafter(2.f, 3.f), Pos::NONE));
++}
++
++void useCompactCandidates_threePlyTrial_fractionalBoundaryExact()
++{
++    Fixture f;
++    for (Depth d : {std::nextafter(2.f, 3.f), std::nextafter(3.f, 2.f), 3.f})
++        assert(useCompactCandidates(f.board, false, d, Pos::NONE, 3));
++    assert(!useCompactCandidates(f.board, false, std::nextafter(3.f, 4.f), Pos::NONE, 3));
++    assert(!useCompactCandidates(f.board, false, 0, Pos::NONE, 3));
++}
++
++void useCompactCandidates_depthThreeExcludedModes_false()
++{
++    Fixture f;
++    assert(!useCompactCandidates(f.board, true, 3, Pos::NONE, 3));
++    assert(!useCompactCandidates(f.board, false, 3, Pos(1, 1), 3));
++    for (Pos p : {Pos(0, 1), Pos(8, 7), Pos(1, 0), Pos(9, 7)})
++        f.board.move(STANDARD, p);
++    assert(!useCompactCandidates(f.board, false, 3, Pos::NONE, 3));
++    f.board.undo(STANDARD);
++    f.board.move(STANDARD, Pos::PASS);
++    assert(!useCompactCandidates(f.board, false, 3, Pos::NONE, 3));
++}
++
++void expandCandidates_depthThreeOutsideTT_noDuplicate()
++{
++    Picker f;
++    f.args.compactCandidates = useCompactCandidates(f.board(), false, 3, Pos::NONE, 3);
++    f.args.ttMove            = Pos(14, 14);
++    auto moves               = f.drain(true);
++    std::set<Pos> seen;
++    for (auto m : moves)
++        assert(seen.insert(m.first).second);
++    assert(moves.front().first == f.args.ttMove && moves.size() == 224 && f.net->calls == 2);
++}
++
++void search_depthThreeDistantEscape_avoidsFalseMate()
++{
++    Recovery compact, full;
++    auto got       = compact.run(Pos(14, 14), true, false, 3);
++    auto tt        = TT.peek(compact.key, 1);
++    auto reference = full.run(Pos(14, 14), false, false, 3);
++    assert(got == Value(10) && got == reference && tt && tt->move == Pos(14, 14));
++    assert(compact.f.net->calls == 2 && full.f.net->calls == 1);
++}
++
++void search_depthThreeInterruptedRecovery_noBound()
++{
++    Recovery r;
++    auto value = r.run(Pos::NONE, true, true, 3);
++    auto tt    = TT.peek(r.key, 1);
++    assert(r.f.net->calls == 2 && value == VALUE_NONE && tt && tt->bound == BOUND_NONE);
++    assert(r.f.board().zobristKey() == r.key);
++}
++
+ }  // namespace
+ void runCompactCandidatesTests()
+ {
++    RUN_TEST(compactCandidates_edgeOverlapAndUndo_sameBits);
++    RUN_TEST(useCompactCandidates_depthTwoControl_unchanged);
++    RUN_TEST(useCompactCandidates_threePlyTrial_fractionalBoundaryExact);
++    RUN_TEST(useCompactCandidates_depthThreeExcludedModes_false);
++    RUN_TEST(expandCandidates_depthThreeOutsideTT_noDuplicate);
++    RUN_TEST(search_depthThreeDistantEscape_avoidsFalseMate);
++    RUN_TEST(search_depthThreeInterruptedRecovery_noBound);
+     RUN_TEST(readSearch_invalidRange_rejected);
+     RUN_TEST(readSearch_missingFlag_legacy);
+     RUN_TEST(readSearch_enabledThenOmitted_resets);

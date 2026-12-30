@@ -1,0 +1,194 @@
+--- a/search/ab/search.cpp
++++ b/search/ab/search.cpp
+@@ -40,6 +40,8 @@
+ #include "parameter.h"
+ #include "searcher.h"
+ #include "searchstack.h"
++#include "../../scripts/search26/observe.h"
++#include "../../scripts/search29/profile.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -643,7 +645,7 @@
+ 
+ bool Search::AB::useCompactCandidates(const Board &board, bool pv, Depth depth, Pos skipMove)
+ {
+-    if (pv || depth <= 0 || depth > 2 || skipMove || board.ply() > 80 || board.passMoveCount())
++    if (pv || depth <= 0 || depth > 3 || skipMove || board.ply() > 80 || board.passMoveCount())
+         return false;
+     const Color oppo = ~board.sideToMove();
+     return !board.p4Count(oppo, A_FIVE) && !board.p4Count(oppo, B_FLEX4)
+@@ -652,6 +654,8 @@
+ 
+ void ABSearcher::search(SearchThread &th)
+ {
++    if (profile29.path)
++        profile29.start = profile29.now();
+     ABSearchData  &sd        = *th.searchDataAs<ABSearchData>();
+     SearchContext &ctx       = th.engine.ctx;
+     SearchOptions &options   = th.options();
+@@ -868,6 +872,9 @@
+     if (!mainThread)
+         return;
+ 
++    if (profile29.path)
++        profile29.total += profile29.now() - profile29.start;
++
+     // Save time adjustment information for next search
+     if (!sd.onePassBlock || sd.completedDepth) {
+         previousBestValue     = bestValue;
+@@ -1757,6 +1764,9 @@
+     if (!PvNode && ttHit && ttDepth >= depth
+         && (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER))) {
+         // Update move heuristics for ttMove
++        if (profile29.path && searchData->compactSearch
++            && useCompactCandidates(board, PvNode, depth, skipMove) && depth <= 2)
++            ++profile29.tt;
+         histTracker.updateTTMoveStats(depth, ttMove, ttValue, beta);
+         return ttValue;
+     }
+@@ -1909,6 +1919,22 @@
+ #endif
+     // In VCN mode the defender may pass (but never against a five, which must be blocked)
+     const bool vcnDefenderPass = vcnEnabled && !vcnIsAttacker && !oppo5;
++    static const bool trace = std::getenv("SEARCH26_TRACE");
++    static const bool active = std::getenv("SEARCH26_ACTIVE");
++    static const bool three = std::getenv("SEARCH29_THREE");
++    auto &prof = profile29;
++    const bool timed = prof.path && Rule == STANDARD && !PvNode && searchData->compactSearch;
++    auto gateStart = timed ? prof.now() : 0;
++    bool eligible = Rule == STANDARD && !PvNode && searchData->compactSearch
++                    && (three || depth <= 2) && useCompactCandidates(board, PvNode, depth, skipMove);
++    if (timed) {
++        if (eligible)
++            ++prof.eligible;
++        else {
++            prof.gate += prof.elapsed(gateStart);
++            ++prof.rejected;
++        }
++    }
+     MovePicker mp(Rule,
+                   board,
+                   MovePicker::ExtraArgs<MovePicker::MAIN> {
+@@ -1923,10 +1949,13 @@
+                       vcnDefenderPass,
+                       vcnIsAttacker,  // threat-strength ordering for the VCN attacker
+                       searchData->policyCache.entries ? &searchData->policyCache : nullptr,
+-                      Rule == STANDARD && !PvNode && searchData->compactSearch
+-                          && useCompactCandidates(board, PvNode, depth, skipMove),
++                      eligible && active,
+                   });
+ 
++    std::optional<CandidateTrace> sample;
++    if (trace && eligible)
++        sample.emplace(board, ss->ply, depth, ttMove);
++
+     // Step 11. Loop through all legal moves until no moves remain
+     // or a beta cutoff occurs.
+     while (true) {
+@@ -1940,12 +1969,22 @@
+                                           improvement > 0))
+             break;
+ #endif
++        observing = sample ? &*sample : nullptr;
++        prof.measuring = timed && eligible;
++        auto pickStart = prof.measuring ? prof.now() : 0;
+         Pos move = mp();
+         // Both pruning guards require a non-losing result. While all
+         // replies lose, exhaust the original set before publishing a loss.
+         if (!move && Rule == STANDARD && !PvNode && searchData->compactSearch
+-            && mp.expandCandidates(bestValue))
++            && mp.expandCandidates(bestValue)) {
++            if (prof.measuring)
++                ++prof.recovery;
+             move = mp();
++        }
++        if (prof.measuring)
++            prof.picker += prof.elapsed(pickStart);
++        prof.measuring = false;
++        observing = nullptr;
+         if (!move)
+             break;
+ #ifdef POLICY_TRAINING
+@@ -2418,6 +2457,9 @@
+             thisThread->numNodes.load(std::memory_order_relaxed) - policyTraceMoveStart);
+ #endif
+ 
++        if (sample)
++            sample->result(move, value, alpha, beta);
++
+         // Update best value, best move and PV.
+         if (value > bestValue) {
+             bestValue = value;
+@@ -2474,6 +2516,9 @@
+         histTracker.addSearchedMove(move, bestMove);
+     }
+ 
++    if (sample)
++        sample->finish();
++
+     // Set singularRoot flag to true if we have only one singular move
+     if (RootNode && nonMatedCount == 1 && (moveCount > 1 || thisThread->rootMoves.size() == 1))
+         searchData->singularRoot = true;
+--- a/search/movepick.cpp
++++ b/search/movepick.cpp
+@@ -26,6 +26,8 @@
+ #include "compact.h"
+ #include "movesort.h"
+ #include "searchthread.h"
++#include "../scripts/search26/observe.h"
++#include "../scripts/search29/profile.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -941,7 +943,12 @@
+     if (candidatesMode != Candidates::Full) {
+         // Rebuild the same subset after undo on the rare recovery path.
+         // One snapshot drives the flags, both scorers and the raw cache.
++        auto t = profile29.measuring ? profile29.now() : 0;
+         const auto local = compactCandidates<3>(board, candidates);
++        if (profile29.measuring) {
++            profile29.mask += profile29.elapsed(t);
++            ++profile29.masks;
++        }
+         if (candidatesMode == Candidates::Compact)
+             candidates = local;
+         else
+@@ -957,6 +964,10 @@
+         hasPolicy = true;
+         if (policyCache) {
+             if (auto *scores = policyCache->lookup(board, candidates)) {
++                if (profile29.measuring)
++                    ++profile29.hits;
++                if (observing)
++                    observing->hit = true;
+                 // Expand only the stored scores, including a short final batch.
+                 return generateMainBatches(
+                     board,
+@@ -972,10 +983,13 @@
+                     });
+             }
+         }
++        auto t = profile29.measuring ? profile29.now() : 0;
+         evaluator->evaluatePolicy(board,
+                                   policy,
+                                   useSmallPolicy ? Evaluation::ACC_LEVEL_HIGH
+                                                  : Evaluation::ACC_LEVEL_BEST);
++        if (profile29.measuring)
++            profile29.policy += profile29.elapsed(t);
+         auto *best = generateMainBatches(
+             board,
+             candidates,
+@@ -1135,6 +1149,12 @@
+                 board.thisThread() ? board.thisThread()->evaluator.get() : nullptr;
+             // Keep generation order intact so a second inspection can reproduce the entire tail.
+             curMove = evaluator ? generateEvaluatorMain(evaluator) : generateClassicalMain();
++            if (profile29.measuring) {
++                ++profile29.lists;
++                profile29.cells += endMove - moves;
++            }
++            if (observing)
++                observing->generated(moves, endMove);
+             if (endMove - moves <= 1
+                 || (size_t(endMove - moves) <= InsertionSortLimit && curMove->score < 0)) {
+                 // A short all-negative list stays in generation order.

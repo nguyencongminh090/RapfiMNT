@@ -822,6 +822,10 @@ if(BUILD_TESTS AND NOT EMSCRIPTEN)
     add_test(NAME rapfi_tests COMMAND rapfi_tests)
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME search29_band
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts/search26"
+                "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_search29.py")
         add_test(NAME search25_replay
             COMMAND "${CMAKE_COMMAND}" -E env
                 "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/scripts"

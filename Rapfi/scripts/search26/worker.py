@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+import time
 from pathlib import Path
 
 from piskvork import Rapfi
@@ -53,6 +54,7 @@ def trial(engine, config, boards, depth):
             if counter.stdout.readline().strip() != "ready":
                 raise RuntimeError(counter.stderr.read())
             rows = []
+            start = time.monotonic_ns()
             for board in boards:
                 move, lines = e.search(board)
                 info = dict(l.split(" ", 2)[1:] for l in lines if l.startswith("INFO "))
@@ -62,6 +64,7 @@ def trial(engine, config, boards, depth):
                 rows.append(
                     (move, int(info["TOTALNODES"]), info["EVAL"], info["BESTLINE"])
                 )
+            elapsed = time.monotonic_ns() - start
             _, events = counter.communicate("done\n", timeout=30)
             assert counter.returncode == 0
         counts = {}
@@ -73,6 +76,7 @@ def trial(engine, config, boards, depth):
             counts[name] = int(value)
         assert len(counts) == 3
     return dict(
+        wall_ns=elapsed,
         nodes=sum(row[1] for row in rows),
         digest=hashlib.sha256(json.dumps(rows).encode()).hexdigest(),
         **counts,
@@ -84,14 +88,23 @@ if __name__ == "__main__":
     for key in ("match", "engine", "off", "on"):
         ap.add_argument(key, type=Path)
     ap.add_argument("--baseline", type=Path, help="separate engine for the off arm")
+    ap.add_argument(
+        "--three", type=Path, help="also run a depth-3 binary with the on config"
+    )
     ap.add_argument("--depth", type=int, default=16)
     ap.add_argument("--pairs", type=int, default=5)
     args = ap.parse_args()
     boards = [m for _, m in roots(args.match) if len(m) in (5, 24)]
     seen = {}
     for pair in range(args.pairs):
-        for arm in ("off", "on")[:: (-1) ** pair]:
-            exe = args.baseline if arm == "off" and args.baseline else args.engine
-            row = trial(exe, getattr(args, arm), boards, args.depth)
+        arms = [
+            ("off", args.baseline or args.engine, args.off),
+            ("on", args.engine, args.on),
+        ]
+        if args.three:
+            arms.append(("three", args.three, args.on))
+        for arm, exe, config in arms[:: (-1) ** pair]:
+            row = trial(exe, config, boards, args.depth)
+            assert row["wall_ns"] > 0
             assert seen.setdefault(arm, row["digest"]) == row["digest"]
             print(json.dumps(dict(pair=pair + 1, arm=arm, **row)), flush=True)
