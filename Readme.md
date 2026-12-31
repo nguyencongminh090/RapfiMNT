@@ -37,7 +37,7 @@ You can download a pre-built package of the Rapfi engine and the Yixinboard GUI 
 
 ## About this repository
 
-This repository builds on upstream [Rapfi](https://github.com/dhbloo/rapfi) (engine sources synced from the upstream `dotb1ue/rapfi` test branch, `b8455f7`, 62 commits after v0.44.1; see the [sync note](Rapfi/docs/notes/2026-12-14-upstream-test-sync.md)) and plays **Freestyle, Standard and Renju** rules. It keeps the upstream engine, protocol and network formats, and extends them with attack-oriented search, analysis commands, faster search internals and a test suite. Every change is checked against the built-in `BENCH` (node count and hash) and the unit tests before it is merged.
+This repository is **RapfiMNT**, a fork whose main goal is to make Rapfi more efficient. It builds on upstream [Rapfi](https://github.com/dhbloo/rapfi) (engine sources synced from the upstream `dotb1ue/rapfi` test branch, `b8455f7`, 62 commits after v0.44.1; see the [sync note](Rapfi/docs/notes/2026-12-14-upstream-test-sync.md)) and plays **Freestyle, Standard and Renju** rules. It keeps the upstream engine, protocol and network formats, and extends them with attack-oriented search, analysis commands, faster search internals and a test suite. Every change is checked against the built-in `BENCH` (node count and hash) and the unit tests before it is merged.
 
 
 
@@ -65,6 +65,7 @@ The work below is merged into this repository. Each item links to its task docum
 
 ### Performance
 
++ **Mix9SVQ inference** ([EVAL-02](Rapfi/docs/todo/EVAL-02-mix9svq-vq-codebook-locality.md), [EVAL-03](Rapfi/docs/todo/EVAL-03-mix9svq-inplace-accumulator-overlay.md), [EVAL-05](Rapfi/docs/todo/EVAL-05-mix9svq-policy-batch-nnz-softmax.md)). Hot-row reordering of the VQ codebook (3.0% fewer network alpha-beta cycles), a convolution update fused with pooling (12.9% fewer) and a batched policy head (2.9% fewer). Each figure was measured against its own baseline, so they do not add up.
 + **Move-ordering speedups** ([PERF-01](Rapfi/docs/todo/PERF-01-movepick-branch-miss.md), [PERF-02](Rapfi/docs/todo/PERF-02-insertion-branch-sort.md), [PERF-06](Rapfi/docs/todo/PERF-06-radix-policy-sort-and-lazy-pick.md)). An LSD radix sort (now 2-pass when `pos` is ascending) and branchless AVX-512 insertion branch for `ScoreComparator`, IEEE-754 float radix sort (`radixSortByPolicy`, about -9% MCTS 1T cycles / -44% branch misses together with PERF-05), lazy Pick-1/Pick-2 (`MAIN_REMAINDER` + AVX-512 `pickBestExcluding`) for evaluator AB, and `NO_INLINE` hoisted `generateClassicalMain` with BMI2 `_pext_u32` `pcodePair`, with identical results on the regression suites.
 + **AB hot-path micro-optimizations** ([PERF-05](Rapfi/docs/todo/PERF-05-ab-hotpath-lmp-atomic-qvcf.md)). Shift-based `futilityMoveCount` (`sarx`, removing `idivl`), pre-`MovePicker` LMP early `break`, single-writer relaxed `SearchThread::incrementNodes()` (removing `lock incq`), and QVCF 0/1-move skip. Combined PERF-05 + PERF-06 cuts Classical AB `BENCH` cycles/instructions by ~20% with identical benchmark results (see [results note](Rapfi/docs/notes/2026-12-17-perf05-perf06-results.md)).
 + **VNNI signed-input affine layer** ([EVAL-01](Rapfi/docs/todo/EVAL-01-vnni-i8i8-input-bias.md)). NNUE evaluation uses a +128 input-bias trick, so one `vpdpbusd` replaces a sign-split sequence on VNNI builds.
@@ -80,6 +81,20 @@ The work below is merged into this repository. Each item links to its task docum
 + **Unit tests** (`BUILD_TESTS`) covering root-move generation, move analysis, SIMD linear layers, VCN, move sorting, razoring, best-thread selection, AB hot-path helpers, protocol and MCTS node, edge and table code (345 tests).
 
 Task status and planned work are listed in [`Rapfi/TODO.md`](Rapfi/TODO.md). Process and design notes are in [`Rapfi/docs/`](Rapfi/docs/README.md).
+
+
+
+## Acknowledgements
+
+RapfiMNT reuses work from [Momoku](https://github.com/mglyn/momoku) by Mu GuanLin and the Momoku contributors (GPL-3.0-only):
+
++ transposition table fixes (empty entries and atomic access),
++ completion of short winning lines in the principal variation,
++ the shifted down projection for AVX2 builds without VNNI,
++ opening books, used for validation and test matches,
++ paired SPRT match and SPSA tuning tools.
+
+Details are in the [reuse note](Rapfi/docs/notes/2026-12-26-momoku-reuse.md). Adapted code keeps its original copyright and license notices.
 
 
 

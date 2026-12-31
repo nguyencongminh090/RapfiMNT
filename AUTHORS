@@ -8,6 +8,10 @@ Nicholas Burtsev (svblsvljb), https://github.com/svblsvljb
 HZY (sigmoid), https://github.com/hzyhhzy
 mglyn, https://github.com/mglyn
 
+RapfiMNT, the fork in this repository, is maintained by nguyencongminh090.
+It adapts code and tools from Momoku, by Mu GuanLin (mglyn) and the Momoku
+contributors: https://github.com/mglyn/momoku
+
 As Rapfi adopts some of Stockfish's code, we acknowledge all authors of Stockfish:
 https://github.com/official-stockfish/Stockfish/blob/HEAD/AUTHORS
 
